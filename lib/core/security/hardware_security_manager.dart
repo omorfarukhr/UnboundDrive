@@ -1,4 +1,6 @@
+import 'dart:convert';
 import 'dart:typed_data';
+import 'package:crypto/crypto.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 /// HardwareSecurityManager
@@ -8,8 +10,8 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 ///
 /// Features:
 /// 1. Hardware-Isolated Cryptographic Key Storage.
-/// 2. Memory Zeroization: Overwrites master keys in RAM with zeroes upon cleanup.
-/// 3. Biometric / Hardware Key binding.
+/// 2. Deterministic Per-Account Salt Derivation (Cross-device compatibility).
+/// 3. Memory Zeroization: Overwrites master keys in RAM with zeroes upon cleanup.
 class HardwareSecurityManager {
   static const FlutterSecureStorage _storage = FlutterSecureStorage(
     aOptions: AndroidOptions(
@@ -25,14 +27,49 @@ class HardwareSecurityManager {
 
   static const String _keyMasterSalt = "ubd_hw_master_salt";
   static const String _keyMasterKeyCheck = "ubd_hw_key_verification";
+  static const String _keyVaultPassPrefix = "ubd_hw_vault_pass_";
 
-  /// Stores a high-entropy cryptographically secure salt in hardware storage
+  static String _normalizePhone(String? phone) {
+    if (phone == null || phone.isEmpty) return "guest";
+    return phone.replaceAll(RegExp(r'\D'), '');
+  }
+
+  /// Derives a deterministic 32-byte salt scoped to the user's phone number.
+  /// Because Argon2id salts are non-secret domain separators, deriving this
+  /// deterministically guarantees the same passphrase yields the exact same
+  /// AES-256 master key on Android, Web, and after re-installs.
+  static Uint8List getAccountSalt(String? phone) {
+    final normalized = _normalizePhone(phone);
+    final digest = sha256.convert(utf8.encode("unbounddrive_v2_salt:$normalized")).bytes;
+    return Uint8List.fromList(digest);
+  }
+
+  /// Stores the user's chosen Vault Passphrase in hardware-backed secure storage
+  /// for this specific account so they don't have to re-enter it on every file open.
+  static Future<void> storeVaultPassphrase(String? phone, String passphrase) async {
+    final key = "$_keyVaultPassPrefix${_normalizePhone(phone)}";
+    await _storage.write(key: key, value: passphrase);
+  }
+
+  /// Reads the stored Vault Passphrase for this account, if cached on this device.
+  static Future<String?> getVaultPassphrase(String? phone) async {
+    final key = "$_keyVaultPassPrefix${_normalizePhone(phone)}";
+    return await _storage.read(key: key);
+  }
+
+  /// Clears cached Vault Passphrase for an account (e.g., on explicit security lock).
+  static Future<void> clearVaultPassphrase(String? phone) async {
+    final key = "$_keyVaultPassPrefix${_normalizePhone(phone)}";
+    await _storage.delete(key: key);
+  }
+
+  /// Stores a high-entropy cryptographically secure salt in hardware storage (legacy support)
   static Future<void> storeHardwareSalt(Uint8List salt) async {
     final hexString = salt.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
     await _storage.write(key: _keyMasterSalt, value: hexString);
   }
 
-  /// Retrieves the hardware salt or generates a new one if missing
+  /// Retrieves the legacy hardware salt if present
   static Future<String?> getHardwareSalt() async {
     return await _storage.read(key: _keyMasterSalt);
   }

@@ -106,6 +106,10 @@ class ResumableTransferManager {
   })  : _circuitBreaker = circuitBreaker ?? CircuitBreaker(serviceName: "ResumableEngine"),
         _pool = pool ?? LoadBalancedTransferPool();
 
+  void resetCircuitBreaker() {
+    _circuitBreaker.reset();
+  }
+
   /// Executes an upload with resumable state journaling and fault tolerance
   Future<List<ChunkRecord>> executeResumableUpload({
     required String transferId,
@@ -215,16 +219,28 @@ class ResumableTransferManager {
     return result;
   }
 
+  static final RegExp _sha256HexPattern = RegExp(r'^[a-fA-F0-9]{64}$');
+
+  static bool _isUbdEnvelope(Uint8List bytes) {
+    return bytes.length >= 52 &&
+        bytes[0] == 0x55 && // 'U'
+        bytes[1] == 0x42 && // 'B'
+        bytes[2] == 0x44 && // 'D'
+        bytes[3] == 0x31; // '1'
+  }
+
   /// Downloads chunks with self-healing verification: corrupt chunks are automatically re-fetched
   Future<Uint8List> executeResumableDownload({
     required List<ChunkRecord> chunkRecords,
     required enc.Key masterKey,
+    List<enc.Key> fallbackKeys = const [],
     required Future<Uint8List> Function(int messageId) downloadFn,
     void Function(double progress, String speed)? onProgress,
   }) async {
     final totalChunks = chunkRecords.length;
     final decryptedChunks = List<Uint8List?>.filled(totalChunks, null);
     final keyBytes = Uint8List.fromList(masterKey.bytes);
+    final fallbackKeyBytesList = fallbackKeys.map((k) => Uint8List.fromList(k.bytes)).toList();
     final stopwatch = Stopwatch()..start();
     int completedCount = 0;
 
@@ -243,23 +259,49 @@ class ResumableTransferManager {
             // Fetch chunk from Telegram
             final encryptedBytes = await _circuitBreaker.execute(() => downloadFn(record.telegramMessageId));
 
-            // Decrypt in background isolate
             Uint8List plaintext;
-            try {
-              plaintext = await IsolateCryptoWorker.openEnvelope(
-                envelopeBytes: encryptedBytes,
-                keyBytes: keyBytes,
-              );
-            } catch (_) {
-              // Fallback to raw bytes if not sealed or direct media
+            if (_isUbdEnvelope(encryptedBytes)) {
+              Uint8List? decrypted;
+              Object? lastCryptoErr;
+
+              try {
+                decrypted = await IsolateCryptoWorker.openEnvelope(
+                  envelopeBytes: encryptedBytes,
+                  keyBytes: keyBytes,
+                );
+              } catch (e) {
+                lastCryptoErr = e;
+              }
+
+              if (decrypted == null && fallbackKeyBytesList.isNotEmpty) {
+                for (final altKeyBytes in fallbackKeyBytesList) {
+                  try {
+                    decrypted = await IsolateCryptoWorker.openEnvelope(
+                      envelopeBytes: encryptedBytes,
+                      keyBytes: altKeyBytes,
+                    );
+                    break;
+                  } catch (_) {}
+                }
+              }
+
+              if (decrypted == null) {
+                throw StateError(
+                  "Decryption failed for chunk ${record.index} (${lastCryptoErr ?? 'Invalid key'}). "
+                  "Please verify your Vault Passphrase.",
+                );
+              }
+              plaintext = decrypted;
+            } else {
+              // Direct unencrypted Telegram file (uploaded outside UnboundDrive encryption)
               plaintext = encryptedBytes;
             }
 
-            // Verify integrity checksum if not a direct telegram sync record
-            if (record.sha256Hash != "tg_verified") {
+            // Strictly verify SHA-256 only when record holds a real 64-char SHA-256 digest
+            if (_sha256HexPattern.hasMatch(record.sha256Hash)) {
               final calculatedHash = await IsolateCryptoWorker.computeSha256Checksum(plaintext);
-              if (calculatedHash != record.sha256Hash && plaintext != encryptedBytes) {
-                plaintext = encryptedBytes;
+              if (calculatedHash.toLowerCase() != record.sha256Hash.toLowerCase()) {
+                throw StateError("SHA-256 integrity mismatch on chunk ${record.index}");
               }
             }
 
@@ -273,6 +315,11 @@ class ResumableTransferManager {
             }
             break;
           } catch (e) {
+            final errStr = e.toString();
+            // Do not retry wrong-passphrase decryption errors on network
+            if (errStr.contains("Decryption failed")) {
+              rethrow;
+            }
             retries++;
             if (retries >= maxRetries) {
               rethrow;

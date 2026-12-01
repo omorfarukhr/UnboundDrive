@@ -6,7 +6,7 @@ import '../../domain/models/drive_item.dart';
 
 class SharePrivacyDialog extends StatefulWidget {
   final DriveItem item;
-  final Function(FilePrivacy privacy) onPrivacyChanged;
+  final Future<DriveItem> Function(FilePrivacy privacy) onPrivacyChanged;
 
   const SharePrivacyDialog({
     super.key,
@@ -20,17 +20,48 @@ class SharePrivacyDialog extends StatefulWidget {
 
 class _SharePrivacyDialogState extends State<SharePrivacyDialog> {
   late FilePrivacy _currentPrivacy;
+  String? _shareUrl;
+  bool _isUpdating = false;
+  String? _errorText;
 
   @override
   void initState() {
     super.initState();
     _currentPrivacy = widget.item.privacy;
+    _shareUrl = widget.item.directShareUrl;
+  }
+
+  Future<void> _selectPrivacy(FilePrivacy targetPrivacy) async {
+    if (_isUpdating || _currentPrivacy == targetPrivacy) return;
+    setState(() {
+      _isUpdating = true;
+      _errorText = null;
+    });
+    try {
+      final updated = await widget.onPrivacyChanged(targetPrivacy);
+      if (mounted) {
+        setState(() {
+          _currentPrivacy = updated.privacy;
+          _shareUrl = updated.directShareUrl;
+          _isUpdating = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _isUpdating = false;
+          _errorText = e.toString();
+        });
+      }
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    final isPublic = _currentPrivacy == FilePrivacy.publicWithLink;
-    final shareUrl = widget.item.directShareUrl ?? "https://dl.unbounddrive.app/f/${widget.item.id.replaceAll('file_', '')}";
+    final isPublic = _currentPrivacy == FilePrivacy.publicWithLink &&
+        _shareUrl != null &&
+        _shareUrl!.isNotEmpty;
+    final shareUrl = _shareUrl ?? "";
 
     return Container(
       padding: const EdgeInsets.all(24),
@@ -107,10 +138,7 @@ class _SharePrivacyDialogState extends State<SharePrivacyDialog> {
 
           // Option 1: Private (Only You)
           InkWell(
-            onTap: () {
-              setState(() => _currentPrivacy = FilePrivacy.privateOnly);
-              widget.onPrivacyChanged(FilePrivacy.privateOnly);
-            },
+            onTap: _isUpdating ? null : () => _selectPrivacy(FilePrivacy.privateOnly),
             borderRadius: BorderRadius.circular(12),
             child: Container(
               padding: const EdgeInsets.all(12),
@@ -180,10 +208,7 @@ class _SharePrivacyDialogState extends State<SharePrivacyDialog> {
 
           // Option 2: Anyone with the link (Public)
           InkWell(
-            onTap: () {
-              setState(() => _currentPrivacy = FilePrivacy.publicWithLink);
-              widget.onPrivacyChanged(FilePrivacy.publicWithLink);
-            },
+            onTap: _isUpdating ? null : () => _selectPrivacy(FilePrivacy.publicWithLink),
             borderRadius: BorderRadius.circular(12),
             child: Container(
               padding: const EdgeInsets.all(12),
@@ -215,7 +240,7 @@ class _SharePrivacyDialogState extends State<SharePrivacyDialog> {
                         ),
                         SizedBox(height: 2),
                         Text(
-                          "Anyone with the link can 1-click download via Chrome or IDM without login.",
+                          "Anyone with the link can decrypt & download in browser even when your phone is offline.",
                           style: TextStyle(color: AppColors.textMuted, fontSize: 12),
                         ),
                       ],
@@ -249,8 +274,36 @@ class _SharePrivacyDialogState extends State<SharePrivacyDialog> {
             ),
           ),
 
+          if (_isUpdating) ...[
+            const SizedBox(height: 16),
+            const Row(
+              children: [
+                SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2, color: AppColors.accent),
+                ),
+                SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    "Publishing Zero-Knowledge Share Link to Telegram...",
+                    style: TextStyle(color: AppColors.textLight, fontSize: 12),
+                  ),
+                ),
+              ],
+            ),
+          ],
+
+          if (_errorText != null) ...[
+            const SizedBox(height: 12),
+            Text(
+              _errorText!,
+              style: const TextStyle(color: AppColors.error, fontSize: 12),
+            ),
+          ],
+
           // Link Display & Copy Button (When Public)
-          if (isPublic) ...[
+          if (isPublic && !_isUpdating) ...[
             const SizedBox(height: 20),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),

@@ -86,3 +86,5 @@ app.*.symbols
 service_account.json
 credentials.json
 active_hashes.json
+server/shares.json
+server/cache/

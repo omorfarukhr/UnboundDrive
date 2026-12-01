@@ -1,8 +1,10 @@
 import 'dart:convert';
 import 'dart:typed_data';
+import 'package:encrypt/encrypt.dart' as enc;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:unbounddrive/core/network/circuit_breaker.dart';
 import 'package:unbounddrive/core/network/load_balanced_transfer_pool.dart';
+import 'package:unbounddrive/core/security/hardware_security_manager.dart';
 import 'package:unbounddrive/core/security/isolate_crypto_worker.dart';
 import 'package:unbounddrive/core/security/secure_vault_manifest.dart';
 import 'package:unbounddrive/core/security/zero_knowledge_crypto.dart';
@@ -231,6 +233,61 @@ void main() {
       expect(rItem.sha256Checksum, equals("abcd1234efgh"));
       expect(rItem.previewText, equals("Sample preview content"));
       expect(rItem.thumbnailBytes, equals(sampleThumb));
+    });
+
+    test('Deterministic account salt matches regardless of + prefix', () {
+      final s1 = HardwareSecurityManager.getAccountSalt("+15555550100");
+      final s2 = HardwareSecurityManager.getAccountSalt("15555550100");
+      expect(s1.length, equals(32));
+      expect(s1, equals(s2));
+    });
+
+    test('ResumableTransferManager decrypts tg_verified chunk & throws on wrong key', () async {
+      final salt = HardwareSecurityManager.getAccountSalt("+15555550100");
+      final rightKeyBytes = await IsolateCryptoWorker.deriveKeyArgon2id(
+        passphrase: "RightPassphrase123",
+        salt: salt,
+        memoryCostKb: 256,
+        timeCost: 1,
+      );
+      final wrongKeyBytes = await IsolateCryptoWorker.deriveKeyArgon2id(
+        passphrase: "WrongPassphrase999",
+        salt: salt,
+        memoryCostKb: 256,
+        timeCost: 1,
+      );
+
+      final plaintext = Uint8List.fromList(utf8.encode("Real MP4 Binary Payload Check"));
+      final envelope = await IsolateCryptoWorker.sealEnvelope(
+        payload: plaintext,
+        keyBytes: rightKeyBytes,
+      );
+
+      final mgr = ResumableTransferManager();
+      const records = [
+        ChunkRecord(
+          index: 0,
+          telegramMessageId: 42,
+          sha256Hash: "tg_verified",
+          byteLength: 100,
+        ),
+      ];
+
+      final decrypted = await mgr.executeResumableDownload(
+        chunkRecords: records,
+        masterKey: enc.Key(rightKeyBytes),
+        downloadFn: (_) async => envelope,
+      );
+      expect(decrypted, equals(plaintext));
+
+      await expectLater(
+        () => mgr.executeResumableDownload(
+          chunkRecords: records,
+          masterKey: enc.Key(wrongKeyBytes),
+          downloadFn: (_) async => envelope,
+        ),
+        throwsA(isA<StateError>()),
+      );
     });
   });
 }

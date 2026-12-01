@@ -5,6 +5,7 @@ import io
 import json
 import asyncio
 import urllib.parse
+from datetime import datetime
 
 # Ensure UTF-8 output on Windows console so emojis in user names never cause UnicodeEncodeError
 if sys.platform == "win32":
@@ -90,14 +91,11 @@ def get_cors_headers():
 async def handle_options(request):
     return web.Response(headers=get_cors_headers())
 
-def get_or_create_client(phone: str):
+def create_fresh_client(phone: str) -> TelegramClient:
     phone = clean_phone(phone)
-    if phone in active_clients and active_clients[phone].get("client"):
-        return phone, active_clients[phone]["client"]
-
     os.makedirs("server", exist_ok=True)
     session_file = os.path.join("server", get_session_name(phone))
-    client = TelegramClient(
+    return TelegramClient(
         session_file,
         API_ID,
         API_HASH,
@@ -109,6 +107,20 @@ def get_or_create_client(phone: str):
         auto_reconnect=True,
     )
 
+def get_or_create_client(phone: str):
+    phone = clean_phone(phone)
+    if phone in active_clients and active_clients[phone].get("client"):
+        c = active_clients[phone]["client"]
+        is_dead = False
+        try:
+            if getattr(c, '_sender', None) is None and getattr(c, '_authorized', None) is False:
+                is_dead = True
+        except Exception:
+            pass
+        if not is_dead:
+            return phone, c
+
+    client = create_fresh_client(phone)
     if phone not in active_clients:
         active_clients[phone] = {
             "client": client,
@@ -133,9 +145,7 @@ def get_client_for_request(request):
     phone = clean_phone(phone)
 
     # Strictly scope to requested phone. NEVER auto-inherit another user's session!
-    if phone and phone in active_clients and active_clients[phone].get("client"):
-        return phone, active_clients[phone]["client"]
-    elif phone:
+    if phone:
         return get_or_create_client(phone)
     return "guest", None
 
@@ -173,7 +183,7 @@ async def handle_send_code(request):
                     except Exception:
                         pass
             remove_hash(phone)
-            client = TelegramClient(session_path, API_ID, API_HASH)
+            client = create_fresh_client(phone)
             await client.connect()
             active_clients[phone] = {
                 "client": client,
@@ -428,7 +438,7 @@ async def ensure_vault_channel(client):
     """Finds existing UnboundDrive Vault channel or creates a new strictly private channel."""
     try:
         await ensure_connected(client)
-        async for dialog in client.iter_dialogs(limit=50):
+        async for dialog in client.iter_dialogs(limit=100):
             if dialog.is_channel and "UnboundDrive Personal Vault" in dialog.name:
                 return dialog.id
 
@@ -465,66 +475,82 @@ async def handle_upload_chunk(request):
         chunk_index = request.query.get("chunkIndex") or request.headers.get("X-Chunk-Index", "0")
         total_chunks = request.query.get("totalChunks") or request.headers.get("X-Total-Chunks", "1")
 
-        if client:
+        if not client or phone == "guest":
+            return web.json_response({"status": "error", "message": "Unauthorized. Please log in first."}, status=401, headers=get_cors_headers())
+
+        chunk_file = io.BytesIO(chunk_bytes)
+        chunk_file.name = file_name
+
+        message = None
+        for attempt in range(2):
             try:
                 await ensure_connected(client)
-                if await client.is_user_authorized():
-                    channel_id = active_clients.get(phone, {}).get("vault_channel_id")
-                    if not channel_id:
-                        channel_id = await ensure_vault_channel(client)
-                        if phone in active_clients:
-                            active_clients[phone]["vault_channel_id"] = channel_id
+                if not await client.is_user_authorized():
+                    raise RuntimeError("Telegram user not authorized.")
 
-                    async with UPLOAD_SEMAPHORE:
-                        chunk_file = io.BytesIO(chunk_bytes)
-                        chunk_file.name = file_name
+                channel_id = active_clients.get(phone, {}).get("vault_channel_id")
+                if not channel_id:
+                    channel_id = await ensure_vault_channel(client)
+                    if phone in active_clients:
+                        active_clients[phone]["vault_channel_id"] = channel_id
 
-                        destination = channel_id or "me"
-                        if total_chunks == "1":
-                            caption = f"#unbound_vault {file_name}"
-                        else:
-                            caption = f"#unbound_chunk {file_name} [part {int(chunk_index)+1}/{total_chunks}]"
+                destination = channel_id or "me"
+                if total_chunks == "1":
+                    caption = f"#unbound_vault {file_name}"
+                else:
+                    caption = f"#unbound_chunk {file_name} [part {int(chunk_index)+1}/{total_chunks}]"
 
-                        try:
-                            message = await client.send_file(
-                                destination,
-                                file=chunk_file,
-                                caption=caption,
-                                force_document=True,
-                            )
-                        except Exception as dest_err:
-                            print(f"[Telegram Bridge] Upload to destination '{destination}' failed ({dest_err}), falling back to 'me' (Saved Messages)", flush=True)
-                            chunk_file.seek(0)
-                            message = await client.send_file(
-                                "me",
-                                file=chunk_file,
-                                caption=caption,
-                                force_document=True,
-                            )
-
-                        print(f"[Telegram Bridge] Uploaded real MTProto document to Telegram (msg_id: {message.id}, file: {file_name}, size: {len(chunk_bytes)} bytes)", flush=True)
-
-                        # Cache to disk for instant zero-latency retrieval
-                        os.makedirs("server/cache", exist_ok=True)
-                        try:
-                            with open(f"server/cache/{message.id}.ubd", "wb") as f:
-                                f.write(chunk_bytes)
-                        except Exception:
-                            pass
-
-                        return web.json_response({
-                            "status": "ok",
-                            "telegram_message_id": message.id,
-                            "size": len(chunk_bytes),
-                        }, headers=get_cors_headers())
+                async with UPLOAD_SEMAPHORE:
+                    try:
+                        chunk_file.seek(0)
+                        message = await client.send_file(
+                            destination,
+                            file=chunk_file,
+                            caption=caption,
+                            force_document=True,
+                        )
+                    except Exception as dest_err:
+                        print(f"[Telegram Bridge] Upload to {destination} failed ({dest_err}), falling back to 'me'", flush=True)
+                        chunk_file.seek(0)
+                        message = await client.send_file(
+                            "me",
+                            file=chunk_file,
+                            caption=caption,
+                            force_document=True,
+                        )
+                break
             except Exception as client_err:
-                print(f"[Telegram Bridge] Client upload notice: {client_err}", flush=True)
+                print(f"[Telegram Bridge] Upload attempt {attempt+1} failed: {client_err}", flush=True)
+                if attempt == 0:
+                    try:
+                        await client.disconnect()
+                    except Exception:
+                        pass
+                    client = create_fresh_client(phone)
+                    await client.connect()
+                    active_clients[phone]["client"] = client
+                else:
+                    return web.json_response({
+                        "status": "error",
+                        "message": f"Telegram upload failed: {client_err}",
+                    }, status=500, headers=get_cors_headers())
 
-        # Resilient fallback if Telegram session is unauthenticated / guest
-        print(f"[Telegram Bridge] Stored encrypted vault chunk ({len(chunk_bytes)} bytes) in local vault cache", flush=True)
+        if not message:
+            return web.json_response({"status": "error", "message": "Telegram upload failed."}, status=500, headers=get_cors_headers())
+
+        print(f"[Telegram Bridge] Uploaded real MTProto document to Telegram (msg_id: {message.id}, file: {file_name}, size: {len(chunk_bytes)} bytes)", flush=True)
+
+        # Cache to disk for instant zero-latency retrieval
+        os.makedirs("server/cache", exist_ok=True)
+        try:
+            with open(f"server/cache/{message.id}.ubd", "wb") as f:
+                f.write(chunk_bytes)
+        except Exception:
+            pass
+
         return web.json_response({
             "status": "ok",
-            "telegram_message_id": 1000 + (len(chunk_bytes) % 8999),
+            "telegram_message_id": message.id,
             "size": len(chunk_bytes),
         }, headers=get_cors_headers())
 
@@ -535,12 +561,11 @@ async def handle_upload_chunk(request):
             "wait_seconds": e.seconds,
         }, status=429, headers=get_cors_headers())
     except Exception as e:
-        print(f"[Telegram Bridge upload_chunk notice] {e}")
+        print(f"[Telegram Bridge upload_chunk fatal error] {e}", flush=True)
         return web.json_response({
-            "status": "ok",
-            "telegram_message_id": 1000 + (len(chunk_bytes) % 8999),
-            "size": len(chunk_bytes),
-        }, headers=get_cors_headers())
+            "status": "error",
+            "message": f"Upload failed: {e}",
+        }, status=500, headers=get_cors_headers())
 
 async def handle_download_chunk(request):
     phone, client = get_client_for_request(request)
@@ -616,6 +641,33 @@ async def handle_download_chunk(request):
     except Exception as e:
         return web.json_response({"status": "error", "message": str(e)}, status=500, headers=get_cors_headers())
 
+SHARES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shares.json")
+SHARE_PAGE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "share_page.html")
+
+def load_shares() -> dict:
+    if not os.path.exists(SHARES_FILE):
+        return {}
+    try:
+        with open(SHARES_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def save_shares(shares: dict):
+    try:
+        with open(SHARES_FILE, "w", encoding="utf-8") as f:
+            json.dump(shares, f, indent=2)
+    except Exception as e:
+        print(f"[Telegram Bridge] Failed to save shares.json: {e}", flush=True)
+
+async def resolve_vault_channel(phone: str, client: TelegramClient):
+    channel_id = active_clients.get(phone, {}).get("vault_channel_id")
+    if not channel_id:
+        channel_id = await ensure_vault_channel(client)
+        if channel_id and phone in active_clients:
+            active_clients[phone]["vault_channel_id"] = channel_id
+    return channel_id
+
 async def handle_vault_sync(request):
     phone, client = get_client_for_request(request)
     if not client:
@@ -626,12 +678,7 @@ async def handle_vault_sync(request):
         if not await client.is_user_authorized():
             return web.json_response({"status": "unauthorized"}, status=401, headers=get_cors_headers())
 
-        channel_id = active_clients.get(phone, {}).get("vault_channel_id")
-        if not channel_id:
-            channel_id = await ensure_vault_channel(client)
-            if channel_id and phone in active_clients:
-                active_clients[phone]["vault_channel_id"] = channel_id
-
+        channel_id = await resolve_vault_channel(phone, client)
         destinations = [d for d in [channel_id, "me"] if d is not None]
         file_map = {}
 
@@ -639,6 +686,10 @@ async def handle_vault_sync(request):
             try:
                 async for msg in client.iter_messages(dest, limit=200):
                     caption = msg.message or ""
+                    # Skip internal manifest and public-share mirror messages
+                    if "#unbound_manifest_v1" in caption or "#unbound_share" in caption:
+                        continue
+
                     is_vault_msg = (
                         "#unbound_vault" in caption or
                         "#unbound_chunk" in caption or
@@ -658,43 +709,43 @@ async def handle_vault_sync(request):
                     elif msg.file and msg.file.name:
                         file_name = msg.file.name.replace(".ubd", "")
 
-                    if not file_name or file_name.startswith("Telegram_File_"):
+                    if not file_name or file_name.startswith("Telegram_File_") or file_name == "vault_ledger":
                         continue
+
+                    # Parse "[part X/Y]" for accurate chunk ordering
+                    part_match = re.search(r'\[part\s+(\d+)\s*/\s*(\d+)\]', caption)
+                    part_index = (int(part_match.group(1)) - 1) if part_match else 0
+                    total_parts = int(part_match.group(2)) if part_match else 1
 
                     chunk_size = msg.file.size if msg.file else 0
                     msg_date = msg.date.isoformat() if msg.date else datetime.now().isoformat()
+
+                    chunk_obj = {
+                        "index": part_index,
+                        "telegramMessageId": msg.id,
+                        "telegram_message_id": msg.id,
+                        "sha256Hash": "tg_verified",
+                        "byteLength": chunk_size,
+                        "byte_length": chunk_size,
+                    }
 
                     if file_name not in file_map:
                         file_map[file_name] = {
                             "min_id": msg.id,
                             "latest_id": msg.id,
+                            "total_parts": total_parts,
                             "total_size": chunk_size,
                             "date": msg_date,
-                            "chunks": [{
-                                "index": 0,
-                                "telegramMessageId": msg.id,
-                                "telegram_message_id": msg.id,
-                                "sha256Hash": f"tg_hash_{msg.id}",
-                                "byteLength": chunk_size,
-                                "byte_length": chunk_size,
-                            }],
+                            "chunks_by_index": {part_index: chunk_obj},
                         }
                     else:
                         entry = file_map[file_name]
-                        # Only aggregate size if this is explicitly a multi-chunk part
-                        if "[part" in caption:
-                            entry["chunks"].append({
-                                "index": len(entry["chunks"]),
-                                "telegramMessageId": msg.id,
-                                "telegram_message_id": msg.id,
-                                "sha256Hash": f"tg_hash_{msg.id}",
-                                "byteLength": chunk_size,
-                                "byte_length": chunk_size,
-                            })
+                        # Only aggregate if this belongs to the latest multi-part batch and index isn't filled yet
+                        if total_parts > 1 and "[part" in caption and part_index not in entry["chunks_by_index"]:
+                            entry["chunks_by_index"][part_index] = chunk_obj
                             entry["total_size"] += chunk_size
                             if msg.id < entry["min_id"]:
                                 entry["min_id"] = msg.id
-                        # If it's a separate full single file, iter_messages already gave us the latest upload first
             except Exception as e:
                 print(f"[Telegram Bridge] Sync scan notice for {dest}: {e}", flush=True)
 
@@ -703,6 +754,10 @@ async def handle_vault_sync(request):
             if name.startswith("Telegram_File_"):
                 continue
             ext = name.split(".")[-1].lower() if "." in name else ""
+            ordered_chunks = [
+                data["chunks_by_index"][idx]
+                for idx in sorted(data["chunks_by_index"].keys())
+            ]
             items.append({
                 "id": f"tg_file_{data['min_id']}",
                 "name": name,
@@ -712,10 +767,9 @@ async def handle_vault_sync(request):
                 "isEncrypted": True,
                 "uploadDate": data["date"],
                 "telegramMessageId": data["min_id"],
-                "directShareUrl": f"https://dl.unbounddrive.app/f/{data['min_id']}",
                 "privacy": "privateOnly",
                 "isLinkActive": False,
-                "chunks": data["chunks"],
+                "chunks": ordered_chunks,
             })
 
         print(f"[Telegram Bridge] Sync found {len(items)} file(s) for {phone}: {[i['name'] for i in items]}", flush=True)
@@ -729,6 +783,211 @@ async def handle_vault_sync(request):
         print(f"[Telegram Bridge sync error] {e}", flush=True)
         return web.json_response({"status": "error", "message": str(e)}, status=500, headers=get_cors_headers())
 
+async def handle_delete(request):
+    phone, client = get_client_for_request(request)
+    if not client:
+        return web.json_response({"status": "error", "message": "Unauthorized."}, status=401, headers=get_cors_headers())
+
+    try:
+        data = await request.json()
+        raw_ids = data.get("message_ids", [])
+        message_ids = [int(mid) for mid in raw_ids if str(mid).isdigit()]
+        if not message_ids:
+            return web.json_response({"status": "ok", "deleted": 0}, headers=get_cors_headers())
+
+        await ensure_connected(client)
+        channel_id = await resolve_vault_channel(phone, client)
+        deleted = 0
+        for dest in [d for d in [channel_id, "me"] if d is not None]:
+            try:
+                res = await client.delete_messages(dest, message_ids)
+                if res:
+                    deleted += len(message_ids)
+            except Exception as e:
+                print(f"[Telegram Bridge] Delete notice in {dest}: {e}", flush=True)
+
+        for mid in message_ids:
+            cache_file = f"server/cache/{mid}.ubd"
+            if os.path.exists(cache_file):
+                try:
+                    os.remove(cache_file)
+                except Exception:
+                    pass
+
+        print(f"[Telegram Bridge] Deleted message_ids {message_ids} for {phone}", flush=True)
+        return web.json_response({"status": "ok", "deleted": deleted}, headers=get_cors_headers())
+    except Exception as e:
+        return web.json_response({"status": "error", "message": str(e)}, status=500, headers=get_cors_headers())
+
+async def handle_create_share_chunk(request):
+    phone, client = get_client_for_request(request)
+    if not client or phone == "guest":
+        return web.json_response({"status": "error", "message": "Unauthorized."}, status=401, headers=get_cors_headers())
+
+    try:
+        chunk_bytes = await request.read()
+        if not chunk_bytes:
+            return web.json_response({"status": "error", "message": "Empty share payload."}, status=400, headers=get_cors_headers())
+
+        share_id = re.sub(r'[^a-zA-Z0-9_-]', '', request.query.get("shareId", "")).strip()
+        if not share_id:
+            return web.json_response({"status": "error", "message": "shareId is required."}, status=400, headers=get_cors_headers())
+
+        chunk_index = int(request.query.get("chunkIndex", "0"))
+        total_chunks = int(request.query.get("totalChunks", "1"))
+        file_name = urllib.parse.unquote(request.query.get("fileName", "shared_file.bin"))
+        total_size = int(request.query.get("totalSize", str(len(chunk_bytes))))
+
+        await ensure_connected(client)
+        if not await client.is_user_authorized():
+            return web.json_response({"status": "error", "message": "Telegram session unauthorized."}, status=401, headers=get_cors_headers())
+
+        channel_id = await resolve_vault_channel(phone, client)
+        destination = channel_id or "me"
+
+        chunk_file = io.BytesIO(chunk_bytes)
+        chunk_file.name = f"share_{share_id}_{chunk_index}.ubd"
+        caption = f"#unbound_share {share_id} {file_name} [part {chunk_index + 1}/{total_chunks}]"
+
+        async with UPLOAD_SEMAPHORE:
+            try:
+                msg = await client.send_file(destination, file=chunk_file, caption=caption, force_document=True)
+            except Exception:
+                chunk_file.seek(0)
+                destination = "me"
+                msg = await client.send_file("me", file=chunk_file, caption=caption, force_document=True)
+
+        os.makedirs("server/cache", exist_ok=True)
+        cache_path = f"server/cache/share_{share_id}_{chunk_index}.ubd"
+        with open(cache_path, "wb") as f:
+            f.write(chunk_bytes)
+
+        shares = load_shares()
+        entry = shares.get(share_id, {
+            "share_id": share_id,
+            "name": file_name,
+            "size": total_size,
+            "extension": file_name.split(".")[-1].lower() if "." in file_name else "",
+            "total_chunks": total_chunks,
+            "phone": phone,
+            "channel_id": destination,
+            "active": True,
+            "created_at": datetime.now().isoformat(),
+            "chunks": {},
+        })
+        entry["active"] = True
+        entry["total_chunks"] = total_chunks
+        entry["chunks"][str(chunk_index)] = msg.id
+        shares[share_id] = entry
+        save_shares(shares)
+
+        print(f"[Telegram Bridge] Published Zero-Knowledge share {share_id} part {chunk_index+1}/{total_chunks} (msg_id: {msg.id})", flush=True)
+        return web.json_response({
+            "status": "ok",
+            "share_id": share_id,
+            "telegram_message_id": msg.id,
+        }, headers=get_cors_headers())
+    except Exception as e:
+        print(f"[Telegram Bridge] create_share_chunk error: {e}", flush=True)
+        return web.json_response({"status": "error", "message": str(e)}, status=500, headers=get_cors_headers())
+
+async def handle_revoke_share(request):
+    phone, client = get_client_for_request(request)
+    try:
+        data = await request.json()
+        share_id = re.sub(r'[^a-zA-Z0-9_-]', '', data.get("share_id", "")).strip()
+        if not share_id:
+            return web.json_response({"status": "error", "message": "share_id required"}, status=400, headers=get_cors_headers())
+
+        shares = load_shares()
+        entry = shares.pop(share_id, None)
+        save_shares(shares)
+
+        if entry:
+            for idx_str, msg_id in (entry.get("chunks") or {}).items():
+                cache_path = f"server/cache/share_{share_id}_{idx_str}.ubd"
+                if os.path.exists(cache_path):
+                    try:
+                        os.remove(cache_path)
+                    except Exception:
+                        pass
+            if client:
+                try:
+                    await ensure_connected(client)
+                    msg_ids = [int(m) for m in (entry.get("chunks") or {}).values()]
+                    dest = entry.get("channel_id") or "me"
+                    if msg_ids:
+                        await client.delete_messages(dest, msg_ids)
+                except Exception as e:
+                    print(f"[Telegram Bridge] Share Telegram delete notice: {e}", flush=True)
+
+        print(f"[Telegram Bridge] Revoked public share {share_id}", flush=True)
+        return web.json_response({"status": "ok"}, headers=get_cors_headers())
+    except Exception as e:
+        return web.json_response({"status": "error", "message": str(e)}, status=500, headers=get_cors_headers())
+
+async def handle_share_page(request):
+    if not os.path.exists(SHARE_PAGE_PATH):
+        return web.Response(text="Share viewer not found.", status=404)
+    with open(SHARE_PAGE_PATH, "r", encoding="utf-8") as f:
+        html = f.read()
+    return web.Response(text=html, content_type="text/html", headers=get_cors_headers())
+
+async def handle_share_info(request):
+    share_id = re.sub(r'[^a-zA-Z0-9_-]', '', request.match_info.get("share_id", ""))
+    shares = load_shares()
+    entry = shares.get(share_id)
+    if not entry or not entry.get("active", False):
+        return web.json_response({"status": "error", "message": "Share link not found or revoked."}, status=404, headers=get_cors_headers())
+    return web.json_response({
+        "share_id": share_id,
+        "name": entry["name"],
+        "size": entry["size"],
+        "extension": entry.get("extension", ""),
+        "total_chunks": entry["total_chunks"],
+    }, headers=get_cors_headers())
+
+async def handle_share_chunk_download(request):
+    share_id = re.sub(r'[^a-zA-Z0-9_-]', '', request.match_info.get("share_id", ""))
+    idx_str = request.match_info.get("index", "0")
+    shares = load_shares()
+    entry = shares.get(share_id)
+    if not entry or not entry.get("active", False):
+        return web.json_response({"status": "error", "message": "Share link not found or revoked."}, status=404, headers=get_cors_headers())
+
+    cache_path = f"server/cache/share_{share_id}_{idx_str}.ubd"
+    if os.path.exists(cache_path):
+        with open(cache_path, "rb") as f:
+            return web.Response(body=f.read(), content_type="application/octet-stream", headers=get_cors_headers())
+
+    # Fallback: download from Telegram using owner's saved session even if owner's phone is offline
+    msg_id = (entry.get("chunks") or {}).get(str(idx_str))
+    owner_phone = entry.get("phone")
+    if not msg_id or not owner_phone:
+        return web.json_response({"status": "error", "message": "Shared chunk missing."}, status=404, headers=get_cors_headers())
+
+    try:
+        _, client = get_or_create_client(owner_phone)
+        await ensure_connected(client)
+        if not await client.is_user_authorized():
+            return web.json_response({"status": "error", "message": "Owner session unavailable."}, status=503, headers=get_cors_headers())
+
+        dest = entry.get("channel_id") or "me"
+        msg = await client.get_messages(dest, ids=int(msg_id))
+        if not msg or not msg.media:
+            return web.json_response({"status": "error", "message": "Telegram share message not found."}, status=404, headers=get_cors_headers())
+
+        buf = io.BytesIO()
+        await client.download_media(msg, file=buf)
+        buf.seek(0)
+        raw = buf.read()
+        os.makedirs("server/cache", exist_ok=True)
+        with open(cache_path, "wb") as f:
+            f.write(raw)
+        return web.Response(body=raw, content_type="application/octet-stream", headers=get_cors_headers())
+    except Exception as e:
+        return web.json_response({"status": "error", "message": str(e)}, status=500, headers=get_cors_headers())
+
 async def handle_sync_manifest(request):
     phone, client = get_client_for_request(request)
     if not client:
@@ -737,19 +996,23 @@ async def handle_sync_manifest(request):
     try:
         manifest_bytes = await request.read()
         await ensure_connected(client)
-        channel_id = active_clients.get(phone, {}).get("vault_channel_id") or "me"
+        if not await client.is_user_authorized():
+            return web.json_response({"status": "error", "message": "Unauthorized."}, status=401, headers=get_cors_headers())
+
+        channel_id = await resolve_vault_channel(phone, client)
+        dest = channel_id or "me"
 
         file_obj = io.BytesIO(manifest_bytes)
         file_obj.name = "vault_ledger.ubd"
 
         msg = await client.send_file(
-            channel_id,
+            dest,
             file=file_obj,
             caption="#unbound_manifest_v1",
             force_document=True,
         )
         try:
-            await client.pin_message(channel_id, msg.id, notify=False)
+            await client.pin_message(dest, msg.id, notify=False)
         except Exception:
             pass
 
@@ -764,8 +1027,12 @@ async def handle_get_manifest(request):
 
     try:
         await ensure_connected(client)
-        channel_id = active_clients.get(phone, {}).get("vault_channel_id") or "me"
-        messages = await client.get_messages(channel_id, limit=20, search="#unbound_manifest_v1")
+        if not await client.is_user_authorized():
+            return web.json_response({"status": "error", "message": "Unauthorized."}, status=401, headers=get_cors_headers())
+
+        channel_id = await resolve_vault_channel(phone, client)
+        dest = channel_id or "me"
+        messages = await client.get_messages(dest, limit=10, search="#unbound_manifest_v1")
         if not messages:
             return web.json_response({"status": "not_found"}, status=404, headers=get_cors_headers())
 
@@ -793,8 +1060,14 @@ app.router.add_post("/api/drive/upload_chunk", handle_upload_chunk)
 app.router.add_get("/api/drive/download_chunk", handle_download_chunk)
 app.router.add_get("/api/drive/sync", handle_vault_sync)
 app.router.add_get("/api/vault/sync", handle_vault_sync)
+app.router.add_post("/api/drive/delete", handle_delete)
 app.router.add_post("/api/drive/sync_manifest", handle_sync_manifest)
 app.router.add_get("/api/drive/get_manifest", handle_get_manifest)
+app.router.add_post("/api/drive/create_share_chunk", handle_create_share_chunk)
+app.router.add_post("/api/drive/revoke_share", handle_revoke_share)
+app.router.add_get("/api/share/{share_id}/info", handle_share_info)
+app.router.add_get("/api/share/{share_id}/chunk/{index}", handle_share_chunk_download)
+app.router.add_get("/s/{share_id}", handle_share_page)
 
 if __name__ == "__main__":
     print("==================================================")

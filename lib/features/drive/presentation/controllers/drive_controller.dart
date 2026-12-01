@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io' as io;
 import 'dart:typed_data';
@@ -5,7 +6,6 @@ import 'package:flutter/foundation.dart';
 import 'package:encrypt/encrypt.dart' as enc;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:http/http.dart' as http;
 import '../../../../core/constants/network_config.dart';
@@ -14,7 +14,6 @@ import '../../../../core/security/encrypted_vault_storage.dart';
 import '../../../../core/security/hardware_security_manager.dart';
 import '../../../../core/security/isolate_crypto_worker.dart';
 import '../../../../core/security/secure_vault_manifest.dart';
-import '../../../../core/security/zero_knowledge_crypto.dart';
 import '../../../../core/utils/thumbnail/thumbnail_helper.dart';
 import '../../../transfers/data/active_upload_notifier.dart';
 import '../../../transfers/data/transfer_manager.dart';
@@ -40,42 +39,102 @@ class DriveController extends StateNotifier<List<DriveItem>> {
   /// key for all persistence operations so that different accounts never
   /// leak files into each other.
   String? _currentPhone;
+  String? _sessionPassphrase;
 
   DriveController(this._storageService, this._uploadNotifier)
       : super(const []);
 
   // ---------------------------------------------------------------------------
-  // Account lifecycle
+  // Account lifecycle & Vault Passphrase
   // ---------------------------------------------------------------------------
+
+  Future<String?> getSavedPassphrase([String? phone]) async {
+    final effectivePhone = phone ?? _currentPhone;
+    if (_sessionPassphrase != null && _sessionPassphrase!.isNotEmpty) {
+      return _sessionPassphrase;
+    }
+    final stored = await HardwareSecurityManager.getVaultPassphrase(effectivePhone);
+    if (stored != null && stored.isNotEmpty) {
+      _sessionPassphrase = stored;
+    }
+    return stored;
+  }
+
+  Future<void> setVaultPassphrase(String passphrase, [String? phone]) async {
+    final effectivePhone = phone ?? _currentPhone;
+    _sessionPassphrase = passphrase;
+    await HardwareSecurityManager.storeVaultPassphrase(effectivePhone, passphrase);
+  }
 
   /// Called when a user logs in (or the app restores a session). Sets the
   /// phone-scoped namespace and loads ONLY that user's persisted files, then
-  /// syncs from Telegram.
+  /// restores cloud manifest and syncs from Telegram.
   Future<void> loadAccountFiles(String? phone) async {
     _currentPhone = phone;
+    _sessionPassphrase = await HardwareSecurityManager.getVaultPassphrase(phone);
 
     // Always start fresh for this account – never carry over another user's
     // in-memory state.
     state = const [];
 
-    // Load from phone-specific cache only
+    // 1. Load from phone-specific local cache
     await _loadPersistedItemsForPhone(phone);
 
-    // Sync from Telegram to pick up any files uploaded from other devices
+    // 2. If passphrase is available, restore folders & encrypted metadata from Telegram manifest
+    if (_sessionPassphrase != null && _sessionPassphrase!.isNotEmpty) {
+      await restoreCloudManifest(_sessionPassphrase!, phone);
+    }
+
+    // 3. Sync from Telegram to pick up any files uploaded directly or from other devices
     await syncFromTelegram(phone);
+  }
+
+  Future<void> restoreCloudManifest(String passphrase, [String? phone]) async {
+    final effectivePhone = phone ?? _currentPhone;
+    try {
+      final masterKey = await _deriveMasterKey(passphrase, effectivePhone);
+      final fallbacks = await _getLegacyFallbackKeys();
+      final remoteManifest = await _storageService.fetchLedgerFromTelegram(
+        masterKey: masterKey,
+        fallbackKeys: fallbacks,
+        userPhone: effectivePhone,
+      );
+      if (remoteManifest != null && remoteManifest.items.isNotEmpty) {
+        final mergedMap = {for (final item in state) item.id: item};
+        for (final remoteItem in remoteManifest.items) {
+          final existing = mergedMap[remoteItem.id];
+          if (existing != null) {
+            mergedMap[remoteItem.id] = remoteItem.copyWith(
+              rawBytes: existing.rawBytes,
+              thumbnailBytes: existing.thumbnailBytes ?? remoteItem.thumbnailBytes,
+              previewText: existing.previewText ?? remoteItem.previewText,
+            );
+          } else {
+            mergedMap[remoteItem.id] = remoteItem;
+          }
+        }
+        state = mergedMap.values.toList();
+        await _persistLedgerCache(effectivePhone);
+      }
+    } catch (_) {}
   }
 
   /// Called on pull-to-refresh or manual sync tap. Does NOT wipe state; instead
   /// merges Telegram cloud state into the existing in-memory items.
   Future<void> reloadPersistedItems([String? phone]) async {
     final effectivePhone = phone ?? _currentPhone;
+    final pass = await getSavedPassphrase(effectivePhone);
+    if (pass != null && pass.isNotEmpty) {
+      await restoreCloudManifest(pass, effectivePhone);
+    }
     await syncFromTelegram(effectivePhone);
   }
 
-  /// Called when the user logs out. Wipes in-memory state but does NOT touch
-  /// the phone-specific persisted cache (so files survive re-login).
+  /// Called when the user logs out. Wipes in-memory state and session passphrase,
+  /// while keeping phone-scoped local cache for faster re-login.
   Future<void> clearCache() async {
     _currentPhone = null;
+    _sessionPassphrase = null;
     state = const [];
   }
 
@@ -128,6 +187,7 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     final effectivePhone = phone ?? _currentPhone;
     try {
       await _persistLedgerCache(effectivePhone);
+      final compactItems = state.map((i) => i.copyWith(thumbnailBytes: null)).toList();
       final manifest = SecureVaultManifest(
         lastUpdated: DateTime.now(),
         channelId: -100982736412,
@@ -137,37 +197,79 @@ class DriveController extends StateNotifier<List<DriveItem>> {
         ledgerJson: manifest.toJson(),
         masterKey: masterKey,
       );
+      // Mirror lightweight encrypted manifest to Telegram Vault channel in background
+      final cloudManifest = SecureVaultManifest(
+        lastUpdated: DateTime.now(),
+        channelId: -100982736412,
+        items: compactItems,
+      );
+      unawaited(_storageService.syncLedgerToTelegram(
+        manifest: cloudManifest,
+        masterKey: masterKey,
+        userPhone: effectivePhone,
+      ));
     } catch (_) {
       // Non-blocking persistence
     }
   }
 
+  Future<void> _persistWithActivePassphrase([String? phone]) async {
+    final effectivePhone = phone ?? _currentPhone;
+    await _persistLedgerCache(effectivePhone);
+    final pass = await getSavedPassphrase(effectivePhone);
+    if (pass != null && pass.isNotEmpty) {
+      final key = await _deriveMasterKey(pass, effectivePhone);
+      await _persistCurrentState(key, effectivePhone);
+    }
+  }
+
   // ---------------------------------------------------------------------------
-  // Upload
+  // Key Derivation
   // ---------------------------------------------------------------------------
 
-  /// Derives master key using hardware salt and Argon2id in a background isolate
-  Future<enc.Key> _deriveMasterKey(String masterPassword) async {
-    final hexSalt = await HardwareSecurityManager.getHardwareSalt();
-    Uint8List salt;
-    if (hexSalt != null && hexSalt.isNotEmpty) {
-      salt = Uint8List.fromList([
-        for (int i = 0; i < hexSalt.length; i += 2)
-          int.parse(hexSalt.substring(i, i + 2), radix: 16)
-      ]);
-    } else {
-      salt = ZeroKnowledgeCrypto.generateSecureSalt(32);
-      await HardwareSecurityManager.storeHardwareSalt(salt);
-    }
+  /// Derives master key using deterministic per-account salt and unified Argon2id
+  /// parameters across Android & Web.
+  Future<enc.Key> _deriveMasterKey(String masterPassword, [String? phone]) async {
+    final effectivePhone = phone ?? _currentPhone;
+    final salt = HardwareSecurityManager.getAccountSalt(effectivePhone);
 
     final keyBytes = await IsolateCryptoWorker.deriveKeyArgon2id(
       passphrase: masterPassword,
       salt: salt,
-      memoryCostKb: 16 * 1024,
-      timeCost: 3,
     );
 
     return enc.Key(keyBytes);
+  }
+
+  /// Derives optional legacy fallback keys only for files uploaded prior to the
+  /// unified cross-device salt migration.
+  Future<List<enc.Key>> _getLegacyFallbackKeys() async {
+    final keys = <enc.Key>[];
+    try {
+      final hexSalt = await HardwareSecurityManager.getHardwareSalt();
+      if (hexSalt != null && hexSalt.isNotEmpty) {
+        final legacySalt = Uint8List.fromList([
+          for (int i = 0; i < hexSalt.length; i += 2)
+            int.parse(hexSalt.substring(i, i + 2), radix: 16)
+        ]);
+        const legacyPwd = "user_vault_secure_pwd";
+        final kWeb = await IsolateCryptoWorker.deriveKeyArgon2id(
+          passphrase: legacyPwd,
+          salt: legacySalt,
+          memoryCostKb: 512,
+          timeCost: 1,
+        );
+        keys.add(enc.Key(kWeb));
+        final kMobile = await IsolateCryptoWorker.deriveKeyArgon2id(
+          passphrase: legacyPwd,
+          salt: legacySalt,
+          memoryCostKb: 16 * 1024,
+          timeCost: 3,
+        );
+        keys.add(enc.Key(kMobile));
+      }
+    } catch (_) {}
+    return keys;
   }
 
   /// Picks files from device storage, encrypts via isolate/web, and uploads with resumable chunking
@@ -183,7 +285,8 @@ class DriveController extends StateNotifier<List<DriveItem>> {
 
     if (result == null || result.files.isEmpty) return;
 
-    final masterKey = await _deriveMasterKey(masterPassword);
+    await setVaultPassphrase(masterPassword, userPhone);
+    final masterKey = await _deriveMasterKey(masterPassword, userPhone);
 
     for (final file in result.files) {
       Uint8List bytes = file.bytes ?? Uint8List(0);
@@ -311,7 +414,8 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     }
 
     final fileHash = await IsolateCryptoWorker.computeSha256Checksum(bytes);
-    final masterKey = await _deriveMasterKey(masterPassword);
+    await setVaultPassphrase(masterPassword, userPhone);
+    final masterKey = await _deriveMasterKey(masterPassword, userPhone);
 
     final uploadedItem = await _storageService.uploadFile(
       fileName: fileName,
@@ -355,11 +459,14 @@ class DriveController extends StateNotifier<List<DriveItem>> {
       return item.rawBytes!;
     }
 
-    final masterKey = await _deriveMasterKey(masterPassword);
+    final effectivePhone = userPhone ?? _currentPhone;
+    final masterKey = await _deriveMasterKey(masterPassword, effectivePhone);
+    final fallbacks = await _getLegacyFallbackKeys();
     final downloadedBytes = await _storageService.downloadFile(
       item: item,
       masterKey: masterKey,
-      userPhone: userPhone,
+      fallbackKeys: fallbacks,
+      userPhone: effectivePhone,
     );
 
     // Cache downloaded bytes into in-memory state so subsequent views don't re-download
@@ -373,12 +480,14 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     return downloadedBytes;
   }
 
+  void resetCircuitBreaker() => _storageService.resetCircuitBreaker();
+
   // ---------------------------------------------------------------------------
   // Folder / item management
   // ---------------------------------------------------------------------------
 
   /// Creates a new virtual folder
-  void createFolder(String folderName, {String? parentFolderId}) {
+  Future<void> createFolder(String folderName, {String? parentFolderId}) async {
     final newFolder = DriveItem(
       id: "folder_${DateTime.now().millisecondsSinceEpoch}",
       name: folderName.trim(),
@@ -389,30 +498,112 @@ class DriveController extends StateNotifier<List<DriveItem>> {
       parentFolderId: parentFolderId,
     );
     state = [newFolder, ...state];
-    _persistLedgerCache();
+    await _persistWithActivePassphrase();
   }
 
-  /// Deletes an item from the drive
-  void deleteItem(String id) {
-    state = state.where((item) => item.id != id).toList();
-    _persistLedgerCache();
-  }
+  /// Deletes an item from local state AND permanently from Telegram Cloud
+  Future<void> deleteItem(String id, {String? userPhone}) async {
+    final effectivePhone = userPhone ?? _currentPhone;
+    final target = state.where((i) => i.id == id).firstOrNull;
+    if (target == null) return;
 
-  /// Sets privacy for a file (PrivateOnly or PublicWithLink)
-  void setPrivacy(String id, FilePrivacy privacy) {
-    state = state.map((item) {
-      if (item.id == id) {
-        final isPublic = privacy == FilePrivacy.publicWithLink;
-        final shareUrl = item.directShareUrl ?? "https://dl.unbounddrive.app/f/${item.id.replaceAll('file_', '')}";
-        return item.copyWith(
-          privacy: privacy,
-          isLinkActive: isPublic,
-          directShareUrl: shareUrl,
+    // Gather all items to remove (including children if deleting a folder)
+    final toRemoveIds = <String>{id};
+    if (target.isFolder) {
+      bool added;
+      do {
+        added = false;
+        for (final item in state) {
+          if (item.parentFolderId != null &&
+              toRemoveIds.contains(item.parentFolderId) &&
+              !toRemoveIds.contains(item.id)) {
+            toRemoveIds.add(item.id);
+            added = true;
+          }
+        }
+      } while (added);
+    }
+
+    final itemsToDelete = state.where((i) => toRemoveIds.contains(i.id)).toList();
+    final msgIds = <int>{};
+    for (final item in itemsToDelete) {
+      if (item.isPublic && item.directShareUrl != null && item.directShareUrl!.isNotEmpty) {
+        await _storageService.revokePublicShare(
+          shareUrl: item.directShareUrl!,
+          userPhone: effectivePhone,
         );
       }
-      return item;
-    }).toList();
-    _persistLedgerCache();
+      if (item.telegramMessageId != null) {
+        msgIds.add(item.telegramMessageId!);
+      }
+      if (item.chunks != null) {
+        for (final c in item.chunks!) {
+          msgIds.add(c.telegramMessageId);
+        }
+      }
+    }
+
+    if (msgIds.isNotEmpty) {
+      await _storageService.deleteTelegramMessages(
+        messageIds: msgIds.toList(),
+        userPhone: effectivePhone,
+      );
+    }
+
+    state = state.where((item) => !toRemoveIds.contains(item.id)).toList();
+    await _persistWithActivePassphrase(effectivePhone);
+  }
+
+  /// Toggles Zero-Knowledge Public Share Link for a file
+  Future<DriveItem> setPrivacy(
+    String id,
+    FilePrivacy privacy, {
+    required String masterPassword,
+    String? userPhone,
+  }) async {
+    final effectivePhone = userPhone ?? _currentPhone;
+    final target = state.firstWhere((item) => item.id == id);
+
+    if (privacy == FilePrivacy.publicWithLink) {
+      // Ensure we have plaintext bytes to seal with the fresh per-file share key
+      final plaintext = (target.rawBytes != null && target.rawBytes!.isNotEmpty)
+          ? target.rawBytes!
+          : await downloadItem(
+              target,
+              masterPassword: masterPassword,
+              userPhone: effectivePhone,
+            );
+
+      final shareUrl = await _storageService.createPublicShare(
+        item: target,
+        plaintextBytes: plaintext,
+        userPhone: effectivePhone,
+      );
+
+      final updated = target.copyWith(
+        privacy: FilePrivacy.publicWithLink,
+        isLinkActive: true,
+        directShareUrl: shareUrl,
+      );
+      state = state.map((i) => i.id == id ? updated : i).toList();
+      await _persistWithActivePassphrase(effectivePhone);
+      return updated;
+    } else {
+      if (target.directShareUrl != null && target.directShareUrl!.isNotEmpty) {
+        await _storageService.revokePublicShare(
+          shareUrl: target.directShareUrl!,
+          userPhone: effectivePhone,
+        );
+      }
+      final updated = target.copyWith(
+        privacy: FilePrivacy.privateOnly,
+        isLinkActive: false,
+        directShareUrl: "",
+      );
+      state = state.map((i) => i.id == id ? updated : i).toList();
+      await _persistWithActivePassphrase(effectivePhone);
+      return updated;
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -482,20 +673,22 @@ class DriveController extends StateNotifier<List<DriveItem>> {
           );
         }
         if (syncedItems.isNotEmpty) {
-          // Build map from current state, preserving in-memory rawBytes/thumbnails
+          // Build map from current state, preserving folders, real chunk SHA-256s,
+          // share status, rawBytes, thumbnails, and parentFolderId.
           final existingMap = {for (var i in state) i.name: i};
           for (final item in syncedItems) {
             final existing = existingMap[item.name];
-            if (existing != null) {
-              // Keep the in-memory data (rawBytes, thumbnailBytes, previewText)
+            if (existing != null && !existing.isFolder) {
+              final sameMsgId = existing.telegramMessageId == item.telegramMessageId &&
+                  existing.chunks != null &&
+                  existing.chunks!.isNotEmpty;
               existingMap[item.name] = existing.copyWith(
                 size: item.size > 0 ? item.size : existing.size,
                 telegramMessageId: item.telegramMessageId ?? existing.telegramMessageId,
-                chunks: item.chunks ?? existing.chunks,
-                directShareUrl: item.directShareUrl ?? existing.directShareUrl,
+                chunks: sameMsgId ? existing.chunks : (item.chunks ?? existing.chunks),
                 uploadDate: item.uploadDate,
               );
-            } else {
+            } else if (existing == null) {
               existingMap[item.name] = item;
             }
           }

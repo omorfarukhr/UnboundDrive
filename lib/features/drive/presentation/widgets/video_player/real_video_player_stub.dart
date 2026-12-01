@@ -146,6 +146,17 @@ class _NativeVideoPlayerWidgetState extends State<NativeVideoPlayerWidget> {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),
+              if (_errorMessage != null)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+                  child: Text(
+                    _errorMessage!,
+                    style: const TextStyle(color: AppColors.textMuted, fontSize: 10),
+                    maxLines: 2,
+                    textAlign: TextAlign.center,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
               const SizedBox(height: 12),
               if (_localTempPath != null)
                 ElevatedButton.icon(

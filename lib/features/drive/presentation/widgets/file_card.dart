@@ -9,6 +9,7 @@ class FileCard extends StatelessWidget {
   final VoidCallback? onTap;
   final VoidCallback? onShareDirect;
   final VoidCallback? onDownload;
+  final VoidCallback? onDelete;
 
   const FileCard({
     super.key,
@@ -17,6 +18,7 @@ class FileCard extends StatelessWidget {
     this.onTap,
     this.onShareDirect,
     this.onDownload,
+    this.onDelete,
   });
 
   @override
@@ -75,6 +77,7 @@ class FileCard extends StatelessWidget {
                       if (value == 'preview') onTap?.call();
                       if (value == 'share') onShareDirect?.call();
                       if (value == 'download') onDownload?.call();
+                      if (value == 'delete') onDelete?.call();
                     },
                     itemBuilder: (context) => [
                       const PopupMenuItem(
@@ -87,27 +90,39 @@ class FileCard extends StatelessWidget {
                           ],
                         ),
                       ),
-                      PopupMenuItem(
-                        value: 'share',
-                        child: Row(
-                          children: [
-                            Icon(
-                              item.isPublic ? Icons.public_rounded : Icons.lock_outline_rounded,
-                              color: item.isPublic ? AppColors.success : AppColors.accent,
-                              size: 18,
-                            ),
-                            const SizedBox(width: 8),
-                            const Text("Share & Privacy", style: TextStyle(color: AppColors.textLight)),
-                          ],
+                      if (!item.isFolder)
+                        PopupMenuItem(
+                          value: 'share',
+                          child: Row(
+                            children: [
+                              Icon(
+                                item.isPublic ? Icons.public_rounded : Icons.lock_outline_rounded,
+                                color: item.isPublic ? AppColors.success : AppColors.accent,
+                                size: 18,
+                              ),
+                              const SizedBox(width: 8),
+                              const Text("Share & Privacy", style: TextStyle(color: AppColors.textLight)),
+                            ],
+                          ),
                         ),
-                      ),
+                      if (!item.isFolder)
+                        const PopupMenuItem(
+                          value: 'download',
+                          child: Row(
+                            children: [
+                              Icon(Icons.download_rounded, color: AppColors.textLight, size: 18),
+                              SizedBox(width: 8),
+                              Text("Download", style: TextStyle(color: AppColors.textLight)),
+                            ],
+                          ),
+                        ),
                       const PopupMenuItem(
-                        value: 'download',
+                        value: 'delete',
                         child: Row(
                           children: [
-                            Icon(Icons.download_rounded, color: AppColors.textLight, size: 18),
+                            Icon(Icons.delete_outline_rounded, color: Colors.redAccent, size: 18),
                             SizedBox(width: 8),
-                            Text("Download", style: TextStyle(color: AppColors.textLight)),
+                            Text("Delete", style: TextStyle(color: Colors.redAccent)),
                           ],
                         ),
                       ),
@@ -300,6 +315,7 @@ class FileCard extends StatelessWidget {
               if (value == 'preview') onTap?.call();
               if (value == 'share') onShareDirect?.call();
               if (value == 'download') onDownload?.call();
+              if (value == 'delete') onDelete?.call();
             },
             itemBuilder: (context) => [
               const PopupMenuItem(
@@ -312,27 +328,39 @@ class FileCard extends StatelessWidget {
                   ],
                 ),
               ),
-              PopupMenuItem(
-                value: 'share',
-                child: Row(
-                  children: [
-                    Icon(
-                      item.isPublic ? Icons.public_rounded : Icons.lock_outline_rounded,
-                      color: item.isPublic ? AppColors.success : AppColors.accent,
-                      size: 18,
-                    ),
-                    const SizedBox(width: 8),
-                    const Text("Share & Privacy", style: TextStyle(color: AppColors.textLight)),
-                  ],
+              if (!item.isFolder)
+                PopupMenuItem(
+                  value: 'share',
+                  child: Row(
+                    children: [
+                      Icon(
+                        item.isPublic ? Icons.public_rounded : Icons.lock_outline_rounded,
+                        color: item.isPublic ? AppColors.success : AppColors.accent,
+                        size: 18,
+                      ),
+                      const SizedBox(width: 8),
+                      const Text("Share & Privacy", style: TextStyle(color: AppColors.textLight)),
+                    ],
+                  ),
                 ),
-              ),
+              if (!item.isFolder)
+                const PopupMenuItem(
+                  value: 'download',
+                  child: Row(
+                    children: [
+                      Icon(Icons.download_rounded, color: AppColors.textLight, size: 18),
+                      SizedBox(width: 8),
+                      Text("Download", style: TextStyle(color: AppColors.textLight)),
+                    ],
+                  ),
+                ),
               const PopupMenuItem(
-                value: 'download',
+                value: 'delete',
                 child: Row(
                   children: [
-                    Icon(Icons.download_rounded, color: AppColors.textLight, size: 18),
+                    Icon(Icons.delete_outline_rounded, color: Colors.redAccent, size: 18),
                     SizedBox(width: 8),
-                    Text("Download", style: TextStyle(color: AppColors.textLight)),
+                    Text("Delete", style: TextStyle(color: Colors.redAccent)),
                   ],
                 ),
               ),

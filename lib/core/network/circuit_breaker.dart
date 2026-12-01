@@ -22,8 +22,8 @@ class CircuitBreaker {
 
   CircuitBreaker({
     required this.serviceName,
-    this.failureThreshold = 3,
-    this.resetTimeout = const Duration(seconds: 15),
+    this.failureThreshold = 5,
+    this.resetTimeout = const Duration(seconds: 5),
   });
 
   CircuitState get state => _state;
@@ -34,12 +34,14 @@ class CircuitBreaker {
     _evaluateState();
 
     if (_state == CircuitState.open) {
-      final waitRemaining = _floodWaitExpiry != null
-          ? _floodWaitExpiry!.difference(DateTime.now()).inSeconds
-          : (_lastFailureTime != null
-              ? resetTimeout.inSeconds - DateTime.now().difference(_lastFailureTime!).inSeconds
-              : 0);
-
+      int waitRemaining = 1;
+      if (_floodWaitExpiry != null && DateTime.now().isBefore(_floodWaitExpiry!)) {
+        waitRemaining = _floodWaitExpiry!.difference(DateTime.now()).inSeconds;
+      } else if (_lastFailureTime != null) {
+        final elapsed = DateTime.now().difference(_lastFailureTime!);
+        final rem = (resetTimeout - elapsed).inSeconds;
+        waitRemaining = rem > 0 ? rem : 1;
+      }
       throw CircuitBreakerOpenException(
         "Circuit for '$serviceName' is OPEN. Cooling down. Retry in ${waitRemaining > 0 ? waitRemaining : 1}s.",
       );
@@ -71,6 +73,7 @@ class CircuitBreaker {
     if (_state == CircuitState.open) {
       if (_lastFailureTime != null && now.difference(_lastFailureTime!) > resetTimeout) {
         _state = CircuitState.halfOpen;
+        _failureCount = 0;
       }
     }
   }
@@ -81,11 +84,15 @@ class CircuitBreaker {
   }
 
   void _onFailure(dynamic error) {
+    final errorStr = error.toString().toLowerCase();
+    // Client-side passphrase errors should not trip the network circuit breaker
+    if (errorStr.contains("decryption failed") || errorStr.contains("wrong vault passphrase")) {
+      return;
+    }
     _failureCount++;
     _lastFailureTime = DateTime.now();
 
     // Detect Telegram FloodWait error (e.g. "Wait 45 seconds")
-    final errorStr = error.toString().toLowerCase();
     if (errorStr.contains("wait") && errorStr.contains("second")) {
       final match = RegExp(r'(\d+)\s*second').firstMatch(errorStr);
       if (match != null) {
