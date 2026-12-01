@@ -36,6 +36,7 @@ abstract class TelegramVaultBackend {
     required int totalChunks,
     required int totalSize,
     String? userPhone,
+    void Function(int uploadedBytes, int totalBytes)? onProgress,
   });
 
   Future<Uint8List> downloadChunk({

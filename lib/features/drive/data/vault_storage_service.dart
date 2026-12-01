@@ -81,6 +81,7 @@ class VaultStorageService {
             : "⚡ Sharding into ${rawChunks.length} Telegram block(s)...",
       );
 
+      final chunkStartStopwatch = Stopwatch()..start();
       final chunkRecords = await _resumableManager.executeResumableUpload(
         transferId: transferId,
         fileName: fileName,
@@ -94,6 +95,29 @@ class VaultStorageService {
             totalChunks: rawChunks.length,
             totalSize: totalSize,
             userPhone: userPhone,
+            onProgress: (uploadedBytes, chunkTotal) {
+              if (rawChunks.length == 1 && chunkTotal > 0) {
+                final ratio = (uploadedBytes / chunkTotal).clamp(0.0, 1.0);
+                final mappedProgress = 0.3 + (ratio * 0.65);
+                final elapsedSec = chunkStartStopwatch.elapsedMilliseconds / 1000.0;
+                final speedMb = elapsedSec > 0 ? (uploadedBytes / (1024 * 1024)) / elapsedSec : 0.0;
+                final speedText = speedMb >= 1.0
+                    ? "${speedMb.toStringAsFixed(1)} MB/s"
+                    : "${(speedMb * 1024).toStringAsFixed(0)} KB/s";
+                _transferManager?.updateProgress(
+                  id: transferId,
+                  bytesTransferred: uploadedBytes.clamp(0, totalSize),
+                  progress: mappedProgress,
+                  speed: speedText,
+                );
+                onProgress?.call(
+                  mappedProgress,
+                  uploadedBytes.clamp(0, totalSize),
+                  speedText,
+                  "🚀 Streaming directly to Telegram Cloud...",
+                );
+              }
+            },
           );
         },
         onProgress: (progress, bytesUploaded, speed) {

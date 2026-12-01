@@ -14,6 +14,7 @@ import '../widgets/file_preview_dialog.dart';
 import '../widgets/storage_meter.dart';
 import '../widgets/share_privacy_dialog.dart';
 import '../widgets/vault_passphrase_dialog.dart';
+import '../../../auth/domain/models/auth_state.dart';
 import '../../../auth/presentation/controllers/auth_controller.dart';
 import '../../../backup/presentation/screens/backup_settings_screen.dart';
 import '../../../auth/presentation/screens/login_screen.dart';
@@ -35,18 +36,41 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
   String _searchQuery = "";
   String? _currentFolderId;
   String? _currentFolderName;
+  bool _isSyncing = false;
+  String? _syncedPhone;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
       final auth = ref.read(authControllerProvider);
-      await ref.read(driveControllerProvider.notifier).loadAccountFiles(auth.phoneNumber);
+      if (auth.phoneNumber != null && auth.phoneNumber!.isNotEmpty) {
+        _triggerAccountSync(auth.phoneNumber!);
+      }
     });
+  }
+
+  Future<void> _triggerAccountSync(String phone) async {
+    if (_syncedPhone == phone) return;
+    _syncedPhone = phone;
+    if (mounted) setState(() => _isSyncing = true);
+    try {
+      await ref.read(driveControllerProvider.notifier).loadAccountFiles(phone);
+    } finally {
+      if (mounted) setState(() => _isSyncing = false);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<AuthState>(authControllerProvider, (previous, next) {
+      if (next.phoneNumber != null &&
+          next.phoneNumber!.isNotEmpty &&
+          next.phoneNumber != _syncedPhone) {
+        _triggerAccountSync(next.phoneNumber!);
+      }
+    });
+
     return Scaffold(
       appBar: AppBar(
         title: Row(
@@ -236,6 +260,35 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
         if (_currentFolderId == null)
           SliverToBoxAdapter(
             child: StorageMeter(totalBackedUp: totalBackedUpFormatted),
+          ),
+
+        if (_isSyncing)
+          SliverToBoxAdapter(
+            child: Container(
+              margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: AppColors.primary.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: AppColors.primary.withValues(alpha: 0.3)),
+              ),
+              child: const Row(
+                children: [
+                  SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2, color: AppColors.accent),
+                  ),
+                  SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      "Syncing all files & folders from your Telegram account...",
+                      style: TextStyle(color: AppColors.textLight, fontSize: 12, fontWeight: FontWeight.w500),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
 
         // Folder Navigation Breadcrumb Header

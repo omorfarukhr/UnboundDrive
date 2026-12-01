@@ -43,7 +43,9 @@ class TdlibNativeBackend implements TelegramVaultBackend {
       StreamController<td.AuthorizationState>.broadcast();
 
   int? _vaultChatId;
+  final Set<int> _allVaultChatIds = <int>{};
   int? _savedMessagesChatId;
+  Future<int?>? _ensuringChannelFuture;
 
   TdlibNativeBackend({FlutterSecureStorage? secureStorage})
       : _secureStorage = secureStorage ?? const FlutterSecureStorage();
@@ -71,7 +73,9 @@ class TdlibNativeBackend implements TelegramVaultBackend {
     _activePhoneDigits = null;
     _latestAuthState = null;
     _vaultChatId = null;
+    _allVaultChatIds.clear();
     _savedMessagesChatId = null;
+    _ensuringChannelFuture = null;
     if (old != null && !old.isClosed) {
       try {
         await old.close(timeout: const Duration(seconds: 5));
@@ -413,30 +417,38 @@ class TdlibNativeBackend implements TelegramVaultBackend {
     );
   }
 
-  Future<int?> _findVaultInChatIds(td.TdClient client, List<int> chatIds) async {
-    if (chatIds.isEmpty) return null;
-    final chats = await Future.wait(chatIds.take(25).map((id) async {
-      try {
-        return await client.invoke(td.GetChat(chatId: id)).timeout(const Duration(seconds: 6));
-      } catch (_) {
-        return null;
-      }
-    }));
-    for (final chat in chats) {
-      if (chat == null) continue;
-      final type = chat.type;
-      if (type is td.ChatTypeSupergroup &&
-          type.isChannel &&
-          chat.title.contains("UnboundDrive Personal Vault")) {
-        return chat.id;
+  Future<List<int>> _findAllVaultInChatIds(td.TdClient client, List<int> chatIds) async {
+    if (chatIds.isEmpty) return const [];
+    final found = <int>[];
+    for (int i = 0; i < chatIds.length; i += 25) {
+      final batch = chatIds.skip(i).take(25);
+      final chats = await Future.wait(batch.map((id) async {
+        try {
+          return await client.invoke(td.GetChat(chatId: id)).timeout(const Duration(seconds: 6));
+        } catch (_) {
+          return null;
+        }
+      }));
+      for (final chat in chats) {
+        if (chat == null) continue;
+        final type = chat.type;
+        if (type is td.ChatTypeSupergroup &&
+            type.isChannel &&
+            chat.title.contains("UnboundDrive Personal Vault")) {
+          found.add(chat.id);
+        }
       }
     }
-    return null;
+    return found;
   }
 
-  Future<int?> _ensureVaultChannel(td.TdClient client, [int? userId]) async {
-    if (_vaultChatId != null) return _vaultChatId;
+  Future<int?> _ensureVaultChannel(td.TdClient client, [int? userId]) {
+    if (_vaultChatId != null) return Future.value(_vaultChatId);
+    return _ensuringChannelFuture ??= _doEnsureVaultChannel(client, userId)
+        .whenComplete(() => _ensuringChannelFuture = null);
+  }
 
+  Future<int?> _doEnsureVaultChannel(td.TdClient client, [int? userId]) async {
     try {
       final meId = userId ?? (await client.invoke(const td.GetMe()).timeout(const Duration(seconds: 10))).id;
       try {
@@ -446,44 +458,36 @@ class TdlibNativeBackend implements TelegramVaultBackend {
         _savedMessagesChatId = saved.id;
       } catch (_) {}
 
-      // 1. Fast local cache search
-      try {
-        final localRes = await client
-            .invoke(const td.SearchChats(query: "UnboundDrive Personal Vault", limit: 10))
-            .timeout(const Duration(seconds: 5));
-        final foundLocal = await _findVaultInChatIds(client, localRes.chatIds);
-        if (foundLocal != null) {
-          _vaultChatId = foundLocal;
-          return _vaultChatId;
+      // 1. Load chat list from Telegram servers so all existing vault channels are visible
+      for (int i = 0; i < 2; i++) {
+        try {
+          await client.invoke(const td.LoadChats(limit: 100)).timeout(const Duration(seconds: 10));
+        } catch (_) {
+          break;
         }
-      } catch (_) {}
+      }
 
-      // 2. Fast server search (single RPC instead of loading 100 unrelated chats)
+      // 2. Scan main chat list + server search
+      final candidateIds = <int>{};
+      try {
+        final chats = await client.invoke(const td.GetChats(limit: 200)).timeout(const Duration(seconds: 10));
+        candidateIds.addAll(chats.chatIds);
+      } catch (_) {}
       try {
         final serverRes = await client
-            .invoke(const td.SearchChatsOnServer(query: "UnboundDrive Personal Vault", limit: 10))
+            .invoke(const td.SearchChatsOnServer(query: "UnboundDrive Personal Vault", limit: 20))
             .timeout(const Duration(seconds: 10));
-        final foundServer = await _findVaultInChatIds(client, serverRes.chatIds);
-        if (foundServer != null) {
-          _vaultChatId = foundServer;
-          return _vaultChatId;
-        }
+        candidateIds.addAll(serverRes.chatIds);
       } catch (_) {}
 
-      // 3. Fallback: scan top 20 chats in parallel
-      try {
-        await client.invoke(const td.LoadChats(limit: 20)).timeout(const Duration(seconds: 8));
-      } catch (_) {}
-      try {
-        final chats = await client.invoke(const td.GetChats(limit: 20)).timeout(const Duration(seconds: 8));
-        final found = await _findVaultInChatIds(client, chats.chatIds);
-        if (found != null) {
-          _vaultChatId = found;
-          return _vaultChatId;
-        }
-      } catch (_) {}
+      final matchingVaults = await _findAllVaultInChatIds(client, candidateIds.toList());
+      if (matchingVaults.isNotEmpty) {
+        _allVaultChatIds.addAll(matchingVaults);
+        _vaultChatId = matchingVaults.first;
+        return _vaultChatId;
+      }
 
-      // 4. Create strictly private UnboundDrive channel
+      // 3. Create strictly private UnboundDrive channel if none exists yet
       final created = await client
           .invoke(const td.CreateNewSupergroupChat(
             title: "UnboundDrive Personal Vault",
@@ -494,6 +498,7 @@ class TdlibNativeBackend implements TelegramVaultBackend {
             forImport: false,
           ))
           .timeout(const Duration(seconds: 15));
+      _allVaultChatIds.add(created.id);
       _vaultChatId = created.id;
       return _vaultChatId;
     } catch (_) {
@@ -561,10 +566,11 @@ class TdlibNativeBackend implements TelegramVaultBackend {
     required int totalChunks,
     required int totalSize,
     String? userPhone,
+    void Function(int uploadedBytes, int totalBytes)? onProgress,
   }) async {
     final client = await _getReadyClient(userPhone);
-    final chatId = _vaultChatId ?? _savedMessagesChatId;
-    if (chatId == null) {
+    final primaryChatId = _vaultChatId ?? _savedMessagesChatId;
+    if (primaryChatId == null) {
       throw StateError("No Telegram vault channel available.");
     }
 
@@ -578,19 +584,67 @@ class TdlibNativeBackend implements TelegramVaultBackend {
         ? "#unbound_vault $fileName"
         : "#unbound_chunk $fileName [part ${chunkIndex + 1}/$totalChunks]";
 
+    try {
+      return await _sendDocumentWithProgress(
+        client: client,
+        chatId: primaryChatId,
+        filePath: tempFile.path,
+        caption: caption,
+        totalBytes: encryptedBytes.length,
+        onProgress: onProgress,
+      );
+    } catch (e) {
+      // Fallback to Saved Messages if channel upload fails due to permission/channel error
+      if (_savedMessagesChatId != null && _savedMessagesChatId != primaryChatId) {
+        return await _sendDocumentWithProgress(
+          client: client,
+          chatId: _savedMessagesChatId!,
+          filePath: tempFile.path,
+          caption: caption,
+          totalBytes: encryptedBytes.length,
+          onProgress: onProgress,
+        );
+      }
+      rethrow;
+    } finally {
+      try {
+        if (await tempFile.exists()) await tempFile.delete();
+      } catch (_) {}
+    }
+  }
+
+  Future<int> _sendDocumentWithProgress({
+    required td.TdClient client,
+    required int chatId,
+    required String filePath,
+    required String caption,
+    required int totalBytes,
+    void Function(int uploadedBytes, int totalBytes)? onProgress,
+  }) async {
     int? tempMessageId;
+    int? tdFileId;
     final sentCompleter = Completer<int>();
+    final bufferedSucceeded = <int, int>{};
+    final bufferedFailed = <int, String>{};
 
     final sub = client.updates.listen((update) {
-      if (tempMessageId == null) return;
-      if (update is td.UpdateMessageSendSucceeded && update.oldMessageId == tempMessageId) {
-        if (!sentCompleter.isCompleted) sentCompleter.complete(update.message.id);
-      } else if (update is td.UpdateMessageSendFailed && update.oldMessageId == tempMessageId) {
-        if (!sentCompleter.isCompleted) {
-          sentCompleter.completeError(
-            Exception("Telegram upload failed (${update.error.code}): ${update.error.message}"),
-          );
+      if (update is td.UpdateMessageSendSucceeded) {
+        if (tempMessageId == null) {
+          bufferedSucceeded[update.oldMessageId] = update.message.id;
+        } else if (update.oldMessageId == tempMessageId) {
+          if (!sentCompleter.isCompleted) sentCompleter.complete(update.message.id);
         }
+      } else if (update is td.UpdateMessageSendFailed) {
+        final msg = "Telegram upload failed (${update.error.code}): ${update.error.message}";
+        if (tempMessageId == null) {
+          bufferedFailed[update.oldMessageId] = msg;
+        } else if (update.oldMessageId == tempMessageId) {
+          if (!sentCompleter.isCompleted) sentCompleter.completeError(Exception(msg));
+        }
+      } else if (update is td.UpdateFile && tdFileId != null && update.file.id == tdFileId) {
+        final uploaded = update.file.remote.uploadedSize;
+        final expected = update.file.expectedSize > 0 ? update.file.expectedSize : totalBytes;
+        onProgress?.call(uploaded, expected);
       }
     });
 
@@ -598,24 +652,32 @@ class TdlibNativeBackend implements TelegramVaultBackend {
       final pendingMsg = await client.invoke(td.SendMessage(
         chatId: chatId,
         inputMessageContent: td.InputMessageDocument(
-          document: td.InputFileLocal(path: tempFile.path),
+          document: td.InputFileLocal(path: filePath),
           disableContentTypeDetection: true,
           caption: td.FormattedText(text: caption, entities: const []),
         ),
       ));
       tempMessageId = pendingMsg.id;
+      tdFileId = _extractFileFromMessage(pendingMsg)?.id;
 
-      // If TDLib already marked it succeeded synchronously
+      // Immediately handle any events that fired before pendingMsg resolved
+      if (bufferedSucceeded.containsKey(tempMessageId)) {
+        onProgress?.call(totalBytes, totalBytes);
+        return bufferedSucceeded[tempMessageId]!;
+      }
+      if (bufferedFailed.containsKey(tempMessageId)) {
+        throw Exception(bufferedFailed[tempMessageId]!);
+      }
       if (pendingMsg.sendingState == null) {
+        onProgress?.call(totalBytes, totalBytes);
         return pendingMsg.id;
       }
 
-      return await sentCompleter.future.timeout(const Duration(minutes: 10));
+      final finalMsgId = await sentCompleter.future.timeout(const Duration(minutes: 10));
+      onProgress?.call(totalBytes, totalBytes);
+      return finalMsgId;
     } finally {
       await sub.cancel();
-      try {
-        if (await tempFile.exists()) await tempFile.delete();
-      } catch (_) {}
     }
   }
 
@@ -636,10 +698,11 @@ class TdlibNativeBackend implements TelegramVaultBackend {
     String? userPhone,
   }) async {
     final client = await _getReadyClient(userPhone);
-    final candidates = <int>[
+    final candidates = <int>{
+      ..._allVaultChatIds,
       if (_vaultChatId != null) _vaultChatId!,
-      if (_savedMessagesChatId != null && _savedMessagesChatId != _vaultChatId) _savedMessagesChatId!,
-    ];
+      if (_savedMessagesChatId != null) _savedMessagesChatId!,
+    }.toList();
 
     td.Message? targetMsg;
     for (final chatId in candidates) {
@@ -679,38 +742,45 @@ class TdlibNativeBackend implements TelegramVaultBackend {
   @override
   Future<List<DriveItem>> syncFiles({String? userPhone}) async {
     final client = await _getReadyClient(userPhone);
-    final candidates = <int>[
+    final candidates = <int>{
+      ..._allVaultChatIds,
       if (_vaultChatId != null) _vaultChatId!,
-      if (_savedMessagesChatId != null && _savedMessagesChatId != _vaultChatId) _savedMessagesChatId!,
-    ];
+      if (_savedMessagesChatId != null) _savedMessagesChatId!,
+    }.toList();
 
     final fileMap = <String, _SyncGroup>{};
     final partRegex = RegExp(r'\[part\s+(\d+)\s*/\s*(\d+)\]');
-    const allowedExts = [".ubd", ".mp4", ".png", ".jpg", ".jpeg", ".pdf", ".zip", ".docx", ".txt", ".webm", ".mkv", ".mov"];
 
     for (final chatId in candidates) {
       int fromMsgId = 0;
-      for (int page = 0; page < 3; page++) {
+      int seenCount = 0;
+      for (int page = 0; page < 25; page++) {
         td.Messages history;
         try {
-          history = await client.invoke(td.GetChatHistory(
-            chatId: chatId,
-            fromMessageId: fromMsgId,
-            offset: 0,
-            limit: 100,
-            onlyLocal: false,
-          ));
+          history = await client
+              .invoke(td.GetChatHistory(
+                chatId: chatId,
+                fromMessageId: fromMsgId,
+                offset: 0,
+                limit: 100,
+                onlyLocal: false,
+              ))
+              .timeout(const Duration(seconds: 15));
         } catch (_) {
           break;
         }
         if (history.messages.isEmpty) break;
-        fromMsgId = history.messages.last.id;
+        final nextFromId = history.messages.last.id;
+        if (nextFromId == fromMsgId && page > 0) break;
+        fromMsgId = nextFromId;
 
         for (final msg in history.messages) {
+          seenCount++;
           final content = msg.content;
           String caption = "";
           String rawFileName = "";
           int fileSize = 0;
+          bool isPhoto = false;
 
           if (content is td.MessageDocument) {
             caption = content.caption.text;
@@ -724,6 +794,12 @@ class TdlibNativeBackend implements TelegramVaultBackend {
             caption = content.caption.text;
             rawFileName = content.audio.fileName;
             fileSize = content.audio.audio.size;
+          } else if (content is td.MessagePhoto && content.photo.sizes.isNotEmpty) {
+            caption = content.caption.text;
+            final largest = content.photo.sizes.last.photo;
+            fileSize = largest.size;
+            rawFileName = "Photo_${msg.id}.jpg";
+            isPhoto = true;
           } else {
             continue;
           }
@@ -732,13 +808,6 @@ class TdlibNativeBackend implements TelegramVaultBackend {
             continue;
           }
 
-          final isVaultMsg = caption.contains("#unbound_vault") ||
-              caption.contains("#unbound_chunk") ||
-              (rawFileName.isNotEmpty &&
-                  allowedExts.any((e) => rawFileName.toLowerCase().endsWith(e)));
-
-          if (!isVaultMsg) continue;
-
           String fileName = "";
           if (caption.contains("#unbound_vault")) {
             fileName = caption.replaceAll("#unbound_vault", "").trim().split(" [part").first.trim();
@@ -746,11 +815,13 @@ class TdlibNativeBackend implements TelegramVaultBackend {
             fileName = caption.replaceAll("#unbound_chunk", "").trim().split(" [part").first.trim();
           } else if (rawFileName.isNotEmpty) {
             fileName = rawFileName.replaceAll(".ubd", "");
+          } else if (caption.trim().isNotEmpty) {
+            fileName = caption.trim().split('\n').first;
+          } else if (isPhoto) {
+            fileName = "Photo_${msg.id}.jpg";
           }
 
-          if (fileName.isEmpty ||
-              fileName.startsWith("Telegram_File_") ||
-              fileName == "vault_ledger") {
+          if (fileName.isEmpty || fileName == "vault_ledger") {
             continue;
           }
 
@@ -783,6 +854,7 @@ class TdlibNativeBackend implements TelegramVaultBackend {
             if (msg.id < existing.minId) existing.minId = msg.id;
           }
         }
+        if (seenCount >= 500) break;
       }
     }
 
@@ -814,10 +886,11 @@ class TdlibNativeBackend implements TelegramVaultBackend {
     if (messageIds.isEmpty) return true;
     try {
       final client = await _getReadyClient(userPhone);
-      for (final chatId in [
+      for (final chatId in {
+        ..._allVaultChatIds,
         if (_vaultChatId != null) _vaultChatId!,
-        if (_savedMessagesChatId != null && _savedMessagesChatId != _vaultChatId) _savedMessagesChatId!,
-      ]) {
+        if (_savedMessagesChatId != null) _savedMessagesChatId!,
+      }) {
         try {
           await client.invoke(td.DeleteMessages(
             chatId: chatId,
@@ -843,30 +916,14 @@ class TdlibNativeBackend implements TelegramVaultBackend {
       final tempFile = io.File("${tempDir.path}/vault_ledger_${DateTime.now().microsecondsSinceEpoch}.ubd");
       await tempFile.writeAsBytes(manifestEnvelope, flush: true);
 
-      int? tempMsgId;
-      final completer = Completer<int>();
-      final sub = client.updates.listen((u) {
-        if (tempMsgId == null) return;
-        if (u is td.UpdateMessageSendSucceeded && u.oldMessageId == tempMsgId) {
-          if (!completer.isCompleted) completer.complete(u.message.id);
-        } else if (u is td.UpdateMessageSendFailed && u.oldMessageId == tempMsgId) {
-          if (!completer.isCompleted) completer.completeError(Exception(u.error.message));
-        }
-      });
-
       try {
-        final msg = await client.invoke(td.SendMessage(
+        final finalId = await _sendDocumentWithProgress(
+          client: client,
           chatId: chatId,
-          inputMessageContent: td.InputMessageDocument(
-            document: td.InputFileLocal(path: tempFile.path),
-            disableContentTypeDetection: true,
-            caption: const td.FormattedText(text: "#unbound_manifest_v1", entities: []),
-          ),
-        ));
-        tempMsgId = msg.id;
-        final finalId = msg.sendingState == null
-            ? msg.id
-            : await completer.future.timeout(const Duration(seconds: 45));
+          filePath: tempFile.path,
+          caption: "#unbound_manifest_v1",
+          totalBytes: manifestEnvelope.length,
+        );
         try {
           await client.invoke(td.PinChatMessage(
             chatId: chatId,
@@ -877,7 +934,6 @@ class TdlibNativeBackend implements TelegramVaultBackend {
         } catch (_) {}
         return true;
       } finally {
-        await sub.cancel();
         try {
           if (await tempFile.exists()) await tempFile.delete();
         } catch (_) {}

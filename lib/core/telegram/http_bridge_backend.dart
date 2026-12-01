@@ -280,6 +280,7 @@ class HttpBridgeBackend implements TelegramVaultBackend {
     required int totalChunks,
     required int totalSize,
     String? userPhone,
+    void Function(int uploadedBytes, int totalBytes)? onProgress,
   }) async {
     final queryParams = <String, String>{
       "fileName": fileName,
