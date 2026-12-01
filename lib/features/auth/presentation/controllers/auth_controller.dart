@@ -31,12 +31,19 @@ class AuthController extends StateNotifier<AuthState> {
     String apiHash = "b18441a1ff607e10a989891a5462e627",
   }) async {
     state = state.copyWith(status: AuthStatus.codeSending, errorMessage: null);
-    final result = await _authService.sendVerificationCode(
-      phoneNumber: phoneNumber,
-      apiId: apiId,
-      apiHash: apiHash,
-    );
-    state = result;
+    try {
+      final result = await _authService.sendVerificationCode(
+        phoneNumber: phoneNumber,
+        apiId: apiId,
+        apiHash: apiHash,
+      );
+      state = result;
+    } catch (e) {
+      state = state.copyWith(
+        status: AuthStatus.error,
+        errorMessage: "Failed to send code: $e",
+      );
+    }
   }
 
   Future<void> verifyCode(String code) async {
@@ -49,23 +56,37 @@ class AuthController extends StateNotifier<AuthState> {
     }
 
     state = state.copyWith(status: AuthStatus.verifyingCode, errorMessage: null);
-    final result = await _authService.verifyCode(
-      phoneNumber: state.phoneNumber!,
-      phoneCodeHash: state.phoneCodeHash!,
-      code: code,
-    );
-    state = result;
+    try {
+      final result = await _authService.verifyCode(
+        phoneNumber: state.phoneNumber!,
+        phoneCodeHash: state.phoneCodeHash!,
+        code: code,
+      );
+      state = result;
+    } catch (e) {
+      state = state.copyWith(
+        status: AuthStatus.error,
+        errorMessage: "OTP verification failed: $e",
+      );
+    }
   }
 
   Future<void> verify2FA(String password) async {
     if (state.phoneNumber == null) return;
 
     state = state.copyWith(status: AuthStatus.verifying2FA, errorMessage: null);
-    final result = await _authService.verify2FA(
-      phoneNumber: state.phoneNumber!,
-      password: password,
-    );
-    state = result;
+    try {
+      final result = await _authService.verify2FA(
+        phoneNumber: state.phoneNumber!,
+        password: password,
+      );
+      state = result;
+    } catch (e) {
+      state = state.copyWith(
+        status: AuthStatus.error,
+        errorMessage: "2FA verification failed: $e",
+      );
+    }
   }
 
   Future<void> logout() async {

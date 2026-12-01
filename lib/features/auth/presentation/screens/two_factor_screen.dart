@@ -3,7 +3,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../app/theme/app_colors.dart';
 import '../../domain/models/auth_state.dart';
 import '../controllers/auth_controller.dart';
-import '../../../drive/presentation/screens/home_drive_screen.dart';
 
 class TwoFactorScreen extends ConsumerStatefulWidget {
   final String phoneNumber;
@@ -37,11 +36,7 @@ class _TwoFactorScreenState extends ConsumerState<TwoFactorScreen> {
 
     ref.listen<AuthState>(authControllerProvider, (previous, next) {
       if (next.status == AuthStatus.authenticated) {
-        Navigator.pushAndRemoveUntil(
-          context,
-          MaterialPageRoute(builder: (_) => const HomeDriveScreen()),
-          (route) => false,
-        );
+        Navigator.of(context).popUntil((route) => route.isFirst);
       }
     });
 

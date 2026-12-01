@@ -278,11 +278,17 @@ class TdlibNativeBackend implements TelegramVaultBackend {
   }) async {
     try {
       final client = await _ensureClientForPhone(phoneNumber);
-      await client.invoke(td.CheckAuthenticationCode(code: code.trim()));
+      await client
+          .invoke(td.CheckAuthenticationCode(code: code.trim()))
+          .timeout(const Duration(seconds: 25));
 
       final nextState = await _waitForAuthChange(
         predicate: (s) =>
-            s is td.AuthorizationStateReady || s is td.AuthorizationStateWaitPassword,
+            s is td.AuthorizationStateReady ||
+            s is td.AuthorizationStateWaitPassword ||
+            s is td.AuthorizationStateWaitRegistration ||
+            s is td.AuthorizationStateClosed,
+        timeout: const Duration(seconds: 25),
       );
 
       if (nextState is td.AuthorizationStateWaitPassword) {
@@ -290,6 +296,22 @@ class TdlibNativeBackend implements TelegramVaultBackend {
           status: AuthStatus.waitingFor2FA,
           phoneNumber: phoneNumber,
           phoneCodeHash: phoneCodeHash,
+        );
+      }
+      if (nextState is td.AuthorizationStateWaitRegistration) {
+        return AuthState(
+          status: AuthStatus.error,
+          phoneNumber: phoneNumber,
+          phoneCodeHash: phoneCodeHash,
+          errorMessage: "This phone number is not registered on Telegram yet. Please sign up in the official Telegram app first.",
+        );
+      }
+      if (nextState is td.AuthorizationStateClosed) {
+        return AuthState(
+          status: AuthStatus.error,
+          phoneNumber: phoneNumber,
+          phoneCodeHash: phoneCodeHash,
+          errorMessage: "Telegram session closed unexpectedly. Please try again.",
         );
       }
       return await _finalizeAuthenticatedSession(client, phoneNumber);
@@ -319,10 +341,14 @@ class TdlibNativeBackend implements TelegramVaultBackend {
   }) async {
     try {
       final client = await _ensureClientForPhone(phoneNumber);
-      await client.invoke(td.CheckAuthenticationPassword(password: password));
+      await client
+          .invoke(td.CheckAuthenticationPassword(password: password))
+          .timeout(const Duration(seconds: 25));
 
       await _waitForAuthChange(
-        predicate: (s) => s is td.AuthorizationStateReady,
+        predicate: (s) =>
+            s is td.AuthorizationStateReady || s is td.AuthorizationStateClosed,
+        timeout: const Duration(seconds: 25),
       );
 
       return await _finalizeAuthenticatedSession(client, phoneNumber);
@@ -344,8 +370,17 @@ class TdlibNativeBackend implements TelegramVaultBackend {
   }
 
   Future<AuthState> _finalizeAuthenticatedSession(td.TdClient client, String phone) async {
-    final me = await client.invoke(const td.GetMe());
-    final vaultId = await _ensureVaultChannel(client, me.id);
+    final me = await client.invoke(const td.GetMe()).timeout(const Duration(seconds: 15));
+    // Grab Saved Messages chat ID quickly without blocking login on full chat-list sync
+    int? quickChatId;
+    try {
+      final saved = await client
+          .invoke(td.CreatePrivateChat(userId: me.id, force: false))
+          .timeout(const Duration(seconds: 5));
+      _savedMessagesChatId = saved.id;
+      quickChatId = saved.id;
+    } catch (_) {}
+
     final username = me.usernames?.activeUsernames.isNotEmpty == true
         ? me.usernames!.activeUsernames.first
         : null;
@@ -361,16 +396,16 @@ class TdlibNativeBackend implements TelegramVaultBackend {
       await prefs.remove(_keyUsername);
     }
     await prefs.setString(_keyTelegramUserId, me.id.toString());
-    if (vaultId != null) {
-      await prefs.setInt(_keyVaultChannelId, vaultId);
-      await _secureStorage.write(key: TelegramConstants.keyVaultChannelId, value: vaultId.toString());
+    if (quickChatId != null) {
+      await prefs.setInt(_keyVaultChannelId, quickChatId);
+      await _secureStorage.write(key: TelegramConstants.keyVaultChannelId, value: quickChatId.toString());
     }
     await _secureStorage.write(key: TelegramConstants.keySessionToken, value: "tdlib_$phone");
 
     return AuthState(
       status: AuthStatus.authenticated,
       phoneNumber: phone,
-      vaultChannelId: vaultId,
+      vaultChannelId: quickChatId,
       userName: me.firstName,
       lastName: me.lastName,
       username: username,
@@ -378,42 +413,87 @@ class TdlibNativeBackend implements TelegramVaultBackend {
     );
   }
 
+  Future<int?> _findVaultInChatIds(td.TdClient client, List<int> chatIds) async {
+    if (chatIds.isEmpty) return null;
+    final chats = await Future.wait(chatIds.take(25).map((id) async {
+      try {
+        return await client.invoke(td.GetChat(chatId: id)).timeout(const Duration(seconds: 6));
+      } catch (_) {
+        return null;
+      }
+    }));
+    for (final chat in chats) {
+      if (chat == null) continue;
+      final type = chat.type;
+      if (type is td.ChatTypeSupergroup &&
+          type.isChannel &&
+          chat.title.contains("UnboundDrive Personal Vault")) {
+        return chat.id;
+      }
+    }
+    return null;
+  }
+
   Future<int?> _ensureVaultChannel(td.TdClient client, [int? userId]) async {
     if (_vaultChatId != null) return _vaultChatId;
 
     try {
-      final meId = userId ?? (await client.invoke(const td.GetMe())).id;
+      final meId = userId ?? (await client.invoke(const td.GetMe()).timeout(const Duration(seconds: 10))).id;
       try {
-        final saved = await client.invoke(td.CreatePrivateChat(userId: meId, force: false));
+        final saved = await client
+            .invoke(td.CreatePrivateChat(userId: meId, force: false))
+            .timeout(const Duration(seconds: 5));
         _savedMessagesChatId = saved.id;
       } catch (_) {}
 
+      // 1. Fast local cache search
       try {
-        await client.invoke(const td.LoadChats(limit: 50));
+        final localRes = await client
+            .invoke(const td.SearchChats(query: "UnboundDrive Personal Vault", limit: 10))
+            .timeout(const Duration(seconds: 5));
+        final foundLocal = await _findVaultInChatIds(client, localRes.chatIds);
+        if (foundLocal != null) {
+          _vaultChatId = foundLocal;
+          return _vaultChatId;
+        }
       } catch (_) {}
 
-      final chats = await client.invoke(const td.GetChats(limit: 100));
-      for (final chatId in chats.chatIds) {
-        try {
-          final chat = await client.invoke(td.GetChat(chatId: chatId));
-          final type = chat.type;
-          if (type is td.ChatTypeSupergroup &&
-              type.isChannel &&
-              chat.title.contains("UnboundDrive Personal Vault")) {
-            _vaultChatId = chat.id;
-            return _vaultChatId;
-          }
-        } catch (_) {}
-      }
+      // 2. Fast server search (single RPC instead of loading 100 unrelated chats)
+      try {
+        final serverRes = await client
+            .invoke(const td.SearchChatsOnServer(query: "UnboundDrive Personal Vault", limit: 10))
+            .timeout(const Duration(seconds: 10));
+        final foundServer = await _findVaultInChatIds(client, serverRes.chatIds);
+        if (foundServer != null) {
+          _vaultChatId = foundServer;
+          return _vaultChatId;
+        }
+      } catch (_) {}
 
-      final created = await client.invoke(const td.CreateNewSupergroupChat(
-        title: "UnboundDrive Personal Vault",
-        isForum: false,
-        isChannel: true,
-        description: "Strictly Private Zero-Knowledge Vault Storage for UnboundDrive. Do not delete.",
-        messageAutoDeleteTime: 0,
-        forImport: false,
-      ));
+      // 3. Fallback: scan top 20 chats in parallel
+      try {
+        await client.invoke(const td.LoadChats(limit: 20)).timeout(const Duration(seconds: 8));
+      } catch (_) {}
+      try {
+        final chats = await client.invoke(const td.GetChats(limit: 20)).timeout(const Duration(seconds: 8));
+        final found = await _findVaultInChatIds(client, chats.chatIds);
+        if (found != null) {
+          _vaultChatId = found;
+          return _vaultChatId;
+        }
+      } catch (_) {}
+
+      // 4. Create strictly private UnboundDrive channel
+      final created = await client
+          .invoke(const td.CreateNewSupergroupChat(
+            title: "UnboundDrive Personal Vault",
+            isForum: false,
+            isChannel: true,
+            description: "Strictly Private Zero-Knowledge Vault Storage for UnboundDrive. Do not delete.",
+            messageAutoDeleteTime: 0,
+            forImport: false,
+          ))
+          .timeout(const Duration(seconds: 15));
       _vaultChatId = created.id;
       return _vaultChatId;
     } catch (_) {
