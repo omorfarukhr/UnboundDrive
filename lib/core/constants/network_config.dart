@@ -1,15 +1,49 @@
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 class NetworkConfig {
+  static const String _prefRelayUrl = "ubd_share_relay_origin";
+  static String? _customOrigin;
+
   /// Default bridge host:
   /// On Web: localhost
-  /// On Android / Mobile: 192.168.10.42 (the host machine running the MTProto Bridge)
+  /// On Android / Mobile: 192.168.10.42 (local LAN relay fallback)
   static String get defaultBridgeHost {
     if (kIsWeb) return "localhost";
     return "192.168.10.42";
   }
 
-  static String get bridgeBaseUrl => "http://$defaultBridgeHost:8086/api";
+  static String get relayOrigin {
+    if (_customOrigin != null && _customOrigin!.isNotEmpty) {
+      return _customOrigin!;
+    }
+    return "http://$defaultBridgeHost:8086";
+  }
+
+  static Future<void> loadCustomRelayOrigin() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final val = prefs.getString(_prefRelayUrl)?.trim();
+      if (val != null && val.isNotEmpty) {
+        _customOrigin = val.endsWith("/") ? val.substring(0, val.length - 1) : val;
+      }
+    } catch (_) {}
+  }
+
+  static Future<void> setCustomRelayOrigin(String? url) async {
+    final prefs = await SharedPreferences.getInstance();
+    final trimmed = url?.trim() ?? "";
+    if (trimmed.isEmpty) {
+      _customOrigin = null;
+      await prefs.remove(_prefRelayUrl);
+    } else {
+      final clean = trimmed.endsWith("/") ? trimmed.substring(0, trimmed.length - 1) : trimmed;
+      _customOrigin = clean;
+      await prefs.setString(_prefRelayUrl, clean);
+    }
+  }
+
+  static String get bridgeBaseUrl => "$relayOrigin/api";
   static String get authUrl => "$bridgeBaseUrl/auth";
   static String get driveUrl => "$bridgeBaseUrl/drive";
 }

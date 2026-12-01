@@ -10,6 +10,7 @@ import '../../../../core/security/hardware_security_manager.dart';
 import '../../../../core/security/isolate_crypto_worker.dart';
 import '../../../../core/security/secure_vault_manifest.dart';
 import '../../../../core/security/zero_knowledge_crypto.dart';
+import '../../../../core/telegram/telegram_backend.dart';
 import '../../../../core/transfers/resumable_transfer_manager.dart';
 import '../../../../core/utils/file_chunker.dart';
 import '../../transfers/data/transfer_manager.dart';
@@ -19,19 +20,19 @@ import '../domain/models/drive_item.dart';
 class VaultStorageService {
   final TransferManager? _transferManager;
   final ResumableTransferManager _resumableManager;
-  final String _bridgeBaseUrl;
+  final TelegramVaultBackend _backend;
 
   VaultStorageService({
     TransferManager? transferManager,
     ResumableTransferManager? resumableManager,
-    String? bridgeBaseUrl,
+    TelegramVaultBackend? backend,
   })  : _transferManager = transferManager,
         _resumableManager = resumableManager ??
             ResumableTransferManager(
               pool: LoadBalancedTransferPool(maxConcurrentWorkers: 4),
               circuitBreaker: CircuitBreaker(serviceName: "MTProtoVaultEngine"),
             ),
-        _bridgeBaseUrl = bridgeBaseUrl ?? NetworkConfig.driveUrl;
+        _backend = backend ?? getTelegramBackend();
 
   void resetCircuitBreaker() => _resumableManager.resetCircuitBreaker();
 
@@ -51,7 +52,6 @@ class VaultStorageService {
 
     onProgress?.call(0.15, 0, "4.8 MB/s", "🔐 Zero-Knowledge AES-256-EtM encryption...");
 
-    // Register active transfer in transfer center
     _transferManager?.addTransfer(
       TransferItem(
         id: transferId,
@@ -65,7 +65,7 @@ class VaultStorageService {
     );
 
     try {
-      // 1. Files <= 50MB are uploaded as 1 complete Telegram file. Files > 50MB are chunked into 20MB blocks.
+      // Files <= 50MB are uploaded as 1 complete Telegram file. Files > 50MB are chunked into 20MB blocks.
       final optimalChunkSize = totalSize <= 50 * 1024 * 1024
           ? totalSize
           : 20 * 1024 * 1024;
@@ -81,57 +81,20 @@ class VaultStorageService {
             : "⚡ Sharding into ${rawChunks.length} Telegram block(s)...",
       );
 
-      // 2. Execute parallel upload with resumable state journaling and isolate crypto
       final chunkRecords = await _resumableManager.executeResumableUpload(
         transferId: transferId,
         fileName: fileName,
         rawChunks: rawChunks,
         masterKey: masterKey,
-        uploadFn: (chunkIdx, encryptedChunk, chunkHash) async {
-          try {
-            final queryParams = <String, String>{
-              "fileName": fileName,
-              "chunkIndex": chunkIdx.toString(),
-              "totalChunks": rawChunks.length.toString(),
-              "totalSize": totalSize.toString(),
-            };
-            if (userPhone != null && userPhone.isNotEmpty) {
-              queryParams["phone"] = userPhone;
-            }
-            final uri = Uri.parse("$_bridgeBaseUrl/upload_chunk").replace(queryParameters: queryParams);
-            final headers = <String, String>{
-              "Content-Type": "application/octet-stream",
-              "X-Chunk-Index": chunkIdx.toString(),
-              "X-Total-Chunks": rawChunks.length.toString(),
-              "X-File-Name": Uri.encodeComponent(fileName),
-              "X-File-Size": totalSize.toString(),
-            };
-            if (userPhone != null && userPhone.isNotEmpty) {
-              headers["X-Phone"] = userPhone;
-            }
-
-            final response = await http
-                .post(uri, headers: headers, body: encryptedChunk)
-                .timeout(const Duration(seconds: 300));
-
-            if (response.statusCode == 200) {
-              final data = jsonDecode(response.body);
-              final msgId = (data["telegram_message_id"] as num?)?.toInt() ??
-                  (data["telegramMessageId"] as num?)?.toInt();
-              if (msgId != null && msgId > 0) {
-                return msgId;
-              }
-              throw Exception("Bridge response missing telegram_message_id");
-            } else if (response.statusCode == 429) {
-              final data = jsonDecode(response.body);
-              final waitSec = data["wait_seconds"] ?? 15;
-              throw Exception("Telegram rate limit: Wait $waitSec seconds");
-            } else {
-              throw Exception("MTProto bridge upload rejected: HTTP ${response.statusCode} - ${response.body}");
-            }
-          } catch (e) {
-            rethrow;
-          }
+        uploadFn: (chunkIdx, encryptedChunk, chunkHash) {
+          return _backend.uploadChunk(
+            encryptedBytes: encryptedChunk,
+            fileName: fileName,
+            chunkIndex: chunkIdx,
+            totalChunks: rawChunks.length,
+            totalSize: totalSize,
+            userPhone: userPhone,
+          );
         },
         onProgress: (progress, bytesUploaded, speed) {
           final mappedProgress = 0.3 + (progress * 0.65);
@@ -155,7 +118,6 @@ class VaultStorageService {
       _transferManager?.completeTransfer(transferId);
       onProgress?.call(1.0, totalSize, "Done", "🛡️ Verified SHA-256 Checksum!");
 
-      // Create new indexed DriveItem
       if (chunkRecords.isEmpty) {
         throw StateError("Upload failed: No chunks were processed.");
       }
@@ -169,13 +131,10 @@ class VaultStorageService {
         isEncrypted: enableEncryption,
         uploadDate: DateTime.now(),
         telegramMessageId: primaryMessageId,
-        directShareUrl: "https://dl.unbounddrive.app/f/${transferId.substring(0, 10)}",
         chunks: chunkRecords,
       );
 
-      // Zeroize local memory
       HardwareSecurityManager.zeroizeMemory(Uint8List.fromList(masterKey.bytes));
-
       return newItem;
     } catch (e) {
       _transferManager?.failTransfer(transferId, e.toString());
@@ -218,50 +177,30 @@ class VaultStorageService {
                 ]
               : <ChunkRecord>[]);
 
-      Uint8List fileData;
-
-      if (effectiveChunks.isNotEmpty) {
-        // Sort chunks by index to ensure exact byte order
-        final sortedChunks = List<ChunkRecord>.from(effectiveChunks)
-          ..sort((a, b) => a.index.compareTo(b.index));
-
-        // Multi-chunk parallel download with self-healing verification
-        fileData = await _resumableManager.executeResumableDownload(
-          chunkRecords: sortedChunks,
-          masterKey: masterKey,
-          fallbackKeys: fallbackKeys,
-          downloadFn: (messageId) async {
-            final queryParams = <String, String>{
-              "message_id": messageId.toString(),
-            };
-            if (userPhone != null && userPhone.isNotEmpty) {
-              queryParams["phone"] = userPhone;
-            }
-            final uri = Uri.parse("$_bridgeBaseUrl/download_chunk").replace(queryParameters: queryParams);
-            final headers = <String, String>{};
-            if (userPhone != null && userPhone.isNotEmpty) {
-              headers["X-Phone"] = userPhone;
-            }
-
-            final response = await http.get(uri, headers: headers).timeout(const Duration(seconds: 300));
-            if (response.statusCode == 200) {
-              return response.bodyBytes;
-            } else {
-              throw Exception("MTProto bridge download error: ${response.statusCode}");
-            }
-          },
-          onProgress: (progress, speed) {
-            _transferManager?.updateProgress(
-              id: transferId,
-              bytesTransferred: (item.size * progress).toInt(),
-              progress: progress,
-              speed: speed,
-            );
-          },
-        );
-      } else {
+      if (effectiveChunks.isEmpty) {
         throw Exception("File '${item.name}' has no linked Telegram message to download.");
       }
+
+      final sortedChunks = List<ChunkRecord>.from(effectiveChunks)
+        ..sort((a, b) => a.index.compareTo(b.index));
+
+      final fileData = await _resumableManager.executeResumableDownload(
+        chunkRecords: sortedChunks,
+        masterKey: masterKey,
+        fallbackKeys: fallbackKeys,
+        downloadFn: (messageId) => _backend.downloadChunk(
+          messageId: messageId,
+          userPhone: userPhone,
+        ),
+        onProgress: (progress, speed) {
+          _transferManager?.updateProgress(
+            id: transferId,
+            bytesTransferred: (item.size * progress).toInt(),
+            progress: progress,
+            speed: speed,
+          );
+        },
+      );
 
       _transferManager?.completeTransfer(transferId);
       HardwareSecurityManager.zeroizeMemory(Uint8List.fromList(masterKey.bytes));
@@ -272,36 +211,19 @@ class VaultStorageService {
     }
   }
 
-  /// Deletes file message(s) permanently from the user's Telegram Vault Channel / Saved Messages
+  Future<List<DriveItem>> syncFiles({String? userPhone}) {
+    return _backend.syncFiles(userPhone: userPhone);
+  }
+
+  /// Deletes file message(s) permanently from Telegram Cloud
   Future<bool> deleteTelegramMessages({
     required List<int> messageIds,
     String? userPhone,
-  }) async {
-    if (messageIds.isEmpty) return true;
-    try {
-      final uri = Uri.parse("$_bridgeBaseUrl/delete");
-      final headers = <String, String>{"Content-Type": "application/json"};
-      if (userPhone != null && userPhone.isNotEmpty) {
-        headers["X-Phone"] = userPhone;
-      }
-      final response = await http
-          .post(
-            uri,
-            headers: headers,
-            body: jsonEncode({
-              "phone_number": userPhone ?? "",
-              "message_ids": messageIds,
-            }),
-          )
-          .timeout(const Duration(seconds: 30));
-      return response.statusCode == 200;
-    } catch (_) {
-      return false;
-    }
+  }) {
+    return _backend.deleteMessages(messageIds: messageIds, userPhone: userPhone);
   }
 
-  /// Creates a Zero-Knowledge Public Share Link by sealing the plaintext with a fresh
-  /// per-file random 256-bit key (placed ONLY in the URL #k= fragment, never stored on server).
+  /// Creates a Zero-Knowledge Public Share Link via the configured open-source Share Relay
   Future<String> createPublicShare({
     required DriveItem item,
     required Uint8List plaintextBytes,
@@ -311,21 +233,19 @@ class VaultStorageService {
       throw StateError("User phone is required to create a public share link.");
     }
 
-    // 1. Fresh random 256-bit share key (never equals masterKey)
     final shareKeyBytes = ZeroKnowledgeCrypto.generateSecureSalt(32);
     final shareKeyB64Url = base64UrlEncode(shareKeyBytes).replaceAll('=', '');
 
-    // 2. Random short share ID
     final idBytes = ZeroKnowledgeCrypto.generateSecureSalt(9);
     final shareId = idBytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
 
-    // 3. Chunk <= 50MB or 20MB parts & seal each chunk with shareKey
     final totalSize = plaintextBytes.length;
     final optimalChunkSize = totalSize <= 50 * 1024 * 1024 ? totalSize : 20 * 1024 * 1024;
     final rawChunks = optimalChunkSize == 0
         ? [Uint8List(0)]
         : FileChunker.chunkBytes(plaintextBytes, optimalChunkSize).map((c) => c.bytes).toList();
 
+    final driveApiBase = NetworkConfig.driveUrl;
     try {
       for (int idx = 0; idx < rawChunks.length; idx++) {
         final sealed = await IsolateCryptoWorker.sealEnvelope(
@@ -333,7 +253,7 @@ class VaultStorageService {
           keyBytes: shareKeyBytes,
         );
 
-        final uri = Uri.parse("$_bridgeBaseUrl/create_share_chunk").replace(
+        final uri = Uri.parse("$driveApiBase/create_share_chunk").replace(
           queryParameters: {
             "shareId": shareId,
             "chunkIndex": idx.toString(),
@@ -348,20 +268,32 @@ class VaultStorageService {
           "X-Phone": userPhone,
         };
 
-        final resp = await http
-            .post(uri, headers: headers, body: sealed)
-            .timeout(const Duration(seconds: 300));
+        try {
+          final resp = await http
+              .post(uri, headers: headers, body: sealed)
+              .timeout(const Duration(seconds: 120));
 
-        if (resp.statusCode != 200) {
-          throw Exception("Failed to publish share chunk ${idx + 1}: HTTP ${resp.statusCode}");
+          if (resp.statusCode != 200) {
+            throw Exception("Share Relay rejected upload: HTTP ${resp.statusCode}");
+          }
+        } on TimeoutException {
+          throw Exception(
+            "Share Relay unreachable at ${NetworkConfig.relayOrigin}. Configure a public Share Relay URL in Settings for offline browser links on mobile data.",
+          );
+        } catch (e) {
+          if (e.toString().contains("SocketException") || e.toString().contains("Connection")) {
+            throw Exception(
+              "Cannot reach Share Relay at ${NetworkConfig.relayOrigin}. Set your public Share Relay URL in Settings -> Share Relay URL.",
+            );
+          }
+          rethrow;
         }
       }
     } finally {
       HardwareSecurityManager.zeroizeMemory(shareKeyBytes);
     }
 
-    final bridgeOrigin = Uri.parse(_bridgeBaseUrl).origin;
-    return "$bridgeOrigin/s/$shareId#k=$shareKeyB64Url";
+    return "${NetworkConfig.relayOrigin}/s/$shareId#k=$shareKeyB64Url";
   }
 
   /// Revokes a Public Share Link and purges share messages from Telegram & relay cache
@@ -375,7 +307,7 @@ class VaultStorageService {
       final shareId = parsed.pathSegments.last;
       if (shareId.isEmpty) return false;
 
-      final uri = Uri.parse("$_bridgeBaseUrl/revoke_share");
+      final uri = Uri.parse("${NetworkConfig.driveUrl}/revoke_share");
       final headers = <String, String>{"Content-Type": "application/json"};
       if (userPhone != null && userPhone.isNotEmpty) {
         headers["X-Phone"] = userPhone;
@@ -402,17 +334,10 @@ class VaultStorageService {
   }) async {
     try {
       final encryptedBytes = manifest.exportEncryptedManifest(masterKey);
-      final uri = Uri.parse("$_bridgeBaseUrl/sync_manifest");
-      final headers = <String, String>{
-        "Content-Type": "application/octet-stream",
-      };
-      if (userPhone != null && userPhone.isNotEmpty) headers["X-Phone"] = userPhone;
-
-      final response = await http
-          .post(uri, headers: headers, body: encryptedBytes)
-          .timeout(const Duration(seconds: 25));
-
-      return response.statusCode == 200;
+      return await _backend.syncManifest(
+        manifestEnvelope: encryptedBytes,
+        userPhone: userPhone,
+      );
     } catch (_) {
       return false;
     }
@@ -425,31 +350,19 @@ class VaultStorageService {
     String? userPhone,
   }) async {
     try {
-      final queryParams = <String, String>{};
-      if (userPhone != null && userPhone.isNotEmpty) {
-        queryParams["phone"] = userPhone;
-      }
-      final uri = Uri.parse("$_bridgeBaseUrl/get_manifest").replace(
-        queryParameters: queryParams.isEmpty ? null : queryParams,
-      );
-      final headers = <String, String>{};
-      if (userPhone != null && userPhone.isNotEmpty) headers["X-Phone"] = userPhone;
-
-      final response = await http.get(uri, headers: headers).timeout(const Duration(seconds: 25));
-      if (response.statusCode != 200 || response.bodyBytes.isEmpty) {
-        return null;
-      }
+      final bytes = await _backend.fetchManifest(userPhone: userPhone);
+      if (bytes == null || bytes.isEmpty) return null;
 
       try {
         return SecureVaultManifest.importEncryptedManifest(
-          envelopeBytes: response.bodyBytes,
+          envelopeBytes: bytes,
           masterKey: masterKey,
         );
       } catch (_) {
         for (final altKey in fallbackKeys) {
           try {
             return SecureVaultManifest.importEncryptedManifest(
-              envelopeBytes: response.bodyBytes,
+              envelopeBytes: bytes,
               masterKey: altKey,
             );
           } catch (_) {}

@@ -7,9 +7,6 @@ import 'package:encrypt/encrypt.dart' as enc;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:http/http.dart' as http;
-import '../../../../core/constants/network_config.dart';
-import '../../../../core/transfers/resumable_transfer_manager.dart';
 import '../../../../core/security/encrypted_vault_storage.dart';
 import '../../../../core/security/hardware_security_manager.dart';
 import '../../../../core/security/isolate_crypto_worker.dart';
@@ -614,87 +611,29 @@ class DriveController extends StateNotifier<List<DriveItem>> {
   Future<void> syncFromTelegram([String? phone]) async {
     final effectivePhone = phone ?? _currentPhone;
     try {
-      final queryParams = <String, String>{};
-      if (effectivePhone != null && effectivePhone.isNotEmpty) {
-        queryParams["phone"] = effectivePhone;
-      }
-      final uri = Uri.parse("${NetworkConfig.driveUrl}/sync").replace(
-        queryParameters: queryParams.isEmpty ? null : queryParams,
-      );
-      final headers = <String, String>{};
-      if (effectivePhone != null && effectivePhone.isNotEmpty) {
-        headers["X-Phone"] = effectivePhone;
-      }
-      final response = await http.get(uri, headers: headers).timeout(const Duration(seconds: 20));
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        final rawItems = (data["items"] as List<dynamic>?) ?? [];
-        final syncedItems = <DriveItem>[];
-        for (final r in rawItems) {
-          if (r is! Map<String, dynamic>) continue;
-          final map = r;
-          final rawChunks = (map["chunks"] as List<dynamic>?) ?? [];
-          final parsedChunks = <ChunkRecord>[];
-          for (final c in rawChunks) {
-            try {
-              if (c is Map<String, dynamic>) {
-                parsedChunks.add(ChunkRecord.fromJson(c));
-              }
-            } catch (_) {}
-          }
-          final msgId = (map["telegramMessageId"] as num?)?.toInt() ??
-              (map["telegram_message_id"] as num?)?.toInt();
-          final size = (map["size"] as num?)?.toInt() ?? 0;
-
-          if (parsedChunks.isEmpty && msgId != null) {
-            parsedChunks.add(
-              ChunkRecord(
-                index: 0,
-                telegramMessageId: msgId,
-                sha256Hash: "tg_verified",
-                byteLength: size,
-              ),
+      final syncedItems = await _storageService.syncFiles(userPhone: effectivePhone);
+      if (syncedItems.isNotEmpty) {
+        // Build map from current state, preserving folders, real chunk SHA-256s,
+        // share status, rawBytes, thumbnails, and parentFolderId.
+        final existingMap = {for (var i in state) i.name: i};
+        for (final item in syncedItems) {
+          final existing = existingMap[item.name];
+          if (existing != null && !existing.isFolder) {
+            final sameMsgId = existing.telegramMessageId == item.telegramMessageId &&
+                existing.chunks != null &&
+                existing.chunks!.isNotEmpty;
+            existingMap[item.name] = existing.copyWith(
+              size: item.size > 0 ? item.size : existing.size,
+              telegramMessageId: item.telegramMessageId ?? existing.telegramMessageId,
+              chunks: sameMsgId ? existing.chunks : (item.chunks ?? existing.chunks),
+              uploadDate: item.uploadDate,
             );
+          } else if (existing == null) {
+            existingMap[item.name] = item;
           }
-
-          syncedItems.add(
-            DriveItem(
-              id: map["id"]?.toString() ?? "tg_file_$msgId",
-              name: map["name"]?.toString() ?? "Telegram File",
-              size: size,
-              extension: map["extension"]?.toString() ?? "",
-              isFolder: map["isFolder"] as bool? ?? false,
-              isEncrypted: map["isEncrypted"] as bool? ?? true,
-              uploadDate: DateTime.tryParse(map["uploadDate"]?.toString() ?? "") ?? DateTime.now(),
-              telegramMessageId: msgId,
-              directShareUrl: map["directShareUrl"]?.toString(),
-              chunks: parsedChunks.isEmpty ? null : parsedChunks,
-            ),
-          );
         }
-        if (syncedItems.isNotEmpty) {
-          // Build map from current state, preserving folders, real chunk SHA-256s,
-          // share status, rawBytes, thumbnails, and parentFolderId.
-          final existingMap = {for (var i in state) i.name: i};
-          for (final item in syncedItems) {
-            final existing = existingMap[item.name];
-            if (existing != null && !existing.isFolder) {
-              final sameMsgId = existing.telegramMessageId == item.telegramMessageId &&
-                  existing.chunks != null &&
-                  existing.chunks!.isNotEmpty;
-              existingMap[item.name] = existing.copyWith(
-                size: item.size > 0 ? item.size : existing.size,
-                telegramMessageId: item.telegramMessageId ?? existing.telegramMessageId,
-                chunks: sameMsgId ? existing.chunks : (item.chunks ?? existing.chunks),
-                uploadDate: item.uploadDate,
-              );
-            } else if (existing == null) {
-              existingMap[item.name] = item;
-            }
-          }
-          state = existingMap.values.toList();
-          await _persistLedgerCache(effectivePhone);
-        }
+        state = existingMap.values.toList();
+        await _persistLedgerCache(effectivePhone);
       }
     } catch (_) {}
   }

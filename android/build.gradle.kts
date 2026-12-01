@@ -24,6 +24,14 @@ subprojects {
         val android = extensions.findByName("android")
         if (android != null) {
             try {
+                val getNamespace = android.javaClass.getMethod("getNamespace")
+                if (getNamespace.invoke(android) == null && project.name == "tdlib") {
+                    val setNamespace = android.javaClass.getMethod("setNamespace", String::class.java)
+                    setNamespace.invoke(android, "org.naji.td.tdlib")
+                    println("SET namespace org.naji.td.tdlib for $name")
+                }
+            } catch (_: Throwable) {}
+            try {
                 val setCompileSdk = android.javaClass.getMethod("setCompileSdk", java.lang.Integer::class.java)
                 setCompileSdk.invoke(android, 36)
                 println("SET compileSdk 36 for $name")

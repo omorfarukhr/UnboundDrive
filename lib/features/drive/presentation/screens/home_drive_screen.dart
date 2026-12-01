@@ -2,7 +2,9 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../app/theme/app_colors.dart';
+import '../../../../core/constants/network_config.dart';
 import '../../../../core/security/hardware_security_manager.dart';
+import '../../../../core/telegram/telegram_backend.dart';
 import '../../../../core/utils/file_download_helper.dart';
 import '../../../../core/utils/file_utils.dart';
 import '../../domain/models/drive_item.dart';
@@ -765,11 +767,99 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
             },
           ),
         ),
+        Container(
+          margin: const EdgeInsets.only(bottom: 10),
+          decoration: BoxDecoration(
+            color: AppColors.darkCard,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: AppColors.darkBorder),
+          ),
+          child: ListTile(
+            leading: Icon(
+              getTelegramBackend().isNativeTdlib ? Icons.cell_tower_rounded : Icons.lan_rounded,
+              color: AppColors.success,
+            ),
+            title: Text(
+              getTelegramBackend().isNativeTdlib
+                  ? "Direct Native TDLib (Universal Network)"
+                  : "HTTP Bridge Transport",
+              style: const TextStyle(color: AppColors.textLight, fontWeight: FontWeight.w600, fontSize: 14),
+            ),
+            subtitle: Text(
+              getTelegramBackend().isNativeTdlib
+                  ? "Phone connects directly to Telegram DC over mobile data or any Wi-Fi"
+                  : "Connected via ${NetworkConfig.relayOrigin}",
+              style: const TextStyle(color: AppColors.textMuted, fontSize: 12),
+            ),
+          ),
+        ),
+        Container(
+          margin: const EdgeInsets.only(bottom: 10),
+          decoration: BoxDecoration(
+            color: AppColors.darkCard,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: AppColors.darkBorder),
+          ),
+          child: ListTile(
+            leading: const Icon(Icons.public_rounded, color: AppColors.primaryLight),
+            title: const Text("Public Share Relay URL", style: TextStyle(color: AppColors.textLight, fontWeight: FontWeight.w600, fontSize: 14)),
+            subtitle: Text(NetworkConfig.relayOrigin, style: const TextStyle(color: AppColors.textMuted, fontSize: 12)),
+            trailing: TextButton(
+              onPressed: () => _showRelayUrlDialog(context),
+              child: const Text("Edit"),
+            ),
+          ),
+        ),
         _buildSettingTile(Icons.security_rounded, "Zero-Central-Database Engine", "No server honeypots or leak vulnerabilities", AppColors.success),
         _buildSettingTile(Icons.memory_rounded, "Argon2id Memory-Hard KDF", "RFC 9106 GPU-resistant derivation", Colors.amber),
         _buildSettingTile(Icons.fingerprint_rounded, "Hardware Keystore / Secure Enclave", "Android Knox / Titan M hardware bound", Colors.cyan),
         _buildSettingTile(Icons.speed_rounded, "MTProto Load-Balanced Pool", "Adaptive 2-8 parallel worker streams", AppColors.primaryLight),
       ],
+    );
+  }
+
+  void _showRelayUrlDialog(BuildContext context) {
+    final ctrl = TextEditingController(text: NetworkConfig.relayOrigin);
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: AppColors.darkCard,
+        title: const Text("Public Share Relay URL", style: TextStyle(color: AppColors.textLight, fontWeight: FontWeight.bold)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              "Set your open-source Share Relay URL (e.g. https://your-relay.onrender.com) so Public Share Links work from anywhere even when your phone is offline.",
+              style: TextStyle(color: AppColors.textMuted, fontSize: 12),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: ctrl,
+              style: const TextStyle(color: AppColors.textLight, fontSize: 13),
+              decoration: const InputDecoration(hintText: "http://192.168.10.42:8086"),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              await NetworkConfig.setCustomRelayOrigin(null);
+              if (ctx.mounted) Navigator.pop(ctx);
+              if (mounted) setState(() {});
+            },
+            child: const Text("Reset", style: TextStyle(color: AppColors.textMuted)),
+          ),
+          ElevatedButton(
+            onPressed: () async {
+              await NetworkConfig.setCustomRelayOrigin(ctrl.text);
+              if (ctx.mounted) Navigator.pop(ctx);
+              if (mounted) setState(() {});
+            },
+            child: const Text("Save"),
+          ),
+        ],
+      ),
     );
   }
 
