@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 import 'dart:typed_data';
 import 'package:encrypt/encrypt.dart' as enc;
 import 'package:http/http.dart' as http;
@@ -15,6 +16,7 @@ import '../../../../core/telegram/telegram_backend.dart';
 import '../../../../core/telegram/vault_messages.dart';
 import '../../../../core/transfers/resumable_transfer_manager.dart';
 import '../../../../core/transfers/upload_journal.dart';
+import '../../../../core/transfers/upload_source.dart';
 import '../../../../core/utils/file_chunker.dart';
 import '../../transfers/data/transfer_manager.dart';
 import '../../transfers/domain/models/transfer_item.dart';
@@ -49,25 +51,22 @@ class VaultStorageService {
   /// Encrypts and uploads a file. With a [journal], an interrupted upload of the
   /// same file continues after its last finished part.
   Future<DriveItem> uploadFile({
-    required String fileName,
-    required Uint8List fileBytes,
-    required String sha256,
+    required UploadSource source,
     required enc.Key masterKey,
     UploadJournal? journal,
     String? folderId,
-    String? localPath,
     String? userPhone,
-    bool enableEncryption = true,
     void Function(double progress, int bytesUploaded, String speed, String stage)? onProgress,
   }) async {
+    final fileName = source.name;
+    final sha256 = await source.sha256();
     final transferId = "tx_${DateTime.now().millisecondsSinceEpoch}_${fileName.hashCode}";
-    final totalSize = fileBytes.length;
+    final totalSize = source.length;
     final fileExt = fileName.contains('.') ? fileName.split('.').last : '';
     final chunkSize = totalSize <= singlePartLimit ? totalSize : partSize;
     final journalKey = PendingUpload.keyFor(fileName, chunkSize, sha256);
 
     _transferManager?.removeResumable(journalKey);
-    onProgress?.call(0.15, 0, "4.8 MB/s", "🔐 Zero-Knowledge AES-256-EtM encryption...");
 
     _transferManager?.addTransfer(
       TransferItem(
@@ -76,14 +75,14 @@ class VaultStorageService {
         totalBytes: totalSize,
         type: TransferType.upload,
         status: TransferStatus.inProgress,
-        isEncrypted: enableEncryption,
+        isEncrypted: true,
         createdAt: DateTime.now(),
         resumeKey: journal == null ? null : journalKey,
       ),
     );
 
     try {
-      final rawChunks = FileChunker.chunkBytes(fileBytes, chunkSize).map((c) => c.bytes).toList();
+      final totalChunks = (totalSize / chunkSize).ceil();
 
       final earlier = journal?.find(journalKey);
       final pending = earlier != null
@@ -95,25 +94,24 @@ class VaultStorageService {
               sha256: sha256,
               uploadId: DateTime.now().microsecondsSinceEpoch.toRadixString(36),
               folderId: folderId,
-              localPath: localPath,
+              localPath: source.path,
               startedAt: DateTime.now(),
             );
       await journal?.put(pending);
 
       onProgress?.call(
-        0.3,
-        (totalSize * 0.3).toInt(),
-        "5.1 MB/s",
-        pending.completed.isNotEmpty
-            ? "⏩ Resuming: ${pending.completed.length} of ${rawChunks.length} parts are already uploaded"
-            : rawChunks.length == 1
-                ? "⚡ Preparing Telegram Cloud vault upload..."
-                : "⚡ Sharding into ${rawChunks.length} Telegram block(s)...",
+        pending.progress,
+        pending.completedBytes,
+        "",
+        pending.completed.isEmpty
+            ? "Encrypting and uploading"
+            : "Resuming: ${pending.completed.length} of $totalChunks parts are already uploaded",
       );
 
       final chunkStartStopwatch = Stopwatch()..start();
       final chunkRecords = await _resumableManager.executeResumableUpload(
-        rawChunks: rawChunks,
+        totalChunks: totalChunks,
+        readChunk: (index) => source.read(index * chunkSize, min((index + 1) * chunkSize, totalSize)),
         masterKey: masterKey,
         completed: pending.completed,
         onChunkDone: (completed) => journal?.put(pending.withCompleted(completed)),
@@ -123,56 +121,42 @@ class VaultStorageService {
             fileName: fileName,
             uploadId: pending.uploadId,
             chunkIndex: chunkIdx,
-            totalChunks: rawChunks.length,
+            totalChunks: totalChunks,
             totalSize: totalSize,
             userPhone: userPhone,
             onProgress: (uploadedBytes, chunkTotal) {
-              if (rawChunks.length == 1 && chunkTotal > 0) {
+              if (totalChunks == 1 && chunkTotal > 0) {
                 final ratio = (uploadedBytes / chunkTotal).clamp(0.0, 1.0);
-                final mappedProgress = 0.3 + (ratio * 0.65);
-                final elapsedSec = chunkStartStopwatch.elapsedMilliseconds / 1000.0;
-                final speedMb = elapsedSec > 0 ? (uploadedBytes / (1024 * 1024)) / elapsedSec : 0.0;
-                final speedText = speedMb >= 1.0
-                    ? "${speedMb.toStringAsFixed(1)} MB/s"
-                    : "${(speedMb * 1024).toStringAsFixed(0)} KB/s";
+                final speedText = formatSpeed(uploadedBytes, chunkStartStopwatch.elapsed);
                 _transferManager?.updateProgress(
                   id: transferId,
                   bytesTransferred: uploadedBytes.clamp(0, totalSize),
-                  progress: mappedProgress,
+                  progress: ratio,
                   speed: speedText,
                 );
                 onProgress?.call(
-                  mappedProgress,
+                  ratio,
                   uploadedBytes.clamp(0, totalSize),
                   speedText,
-                  "🚀 Streaming directly to Telegram Cloud...",
+                  "Uploading",
                 );
               }
             },
           );
         },
         onProgress: (progress, bytesUploaded, speed) {
-          final mappedProgress = 0.3 + (progress * 0.65);
           _transferManager?.updateProgress(
             id: transferId,
             bytesTransferred: bytesUploaded,
-            progress: mappedProgress,
+            progress: progress,
             speed: speed,
           );
-          onProgress?.call(
-            mappedProgress,
-            bytesUploaded,
-            speed,
-            rawChunks.length == 1
-                ? "🚀 Streaming directly to Telegram Cloud..."
-                : "🚀 Streaming chunk ${bytesUploaded ~/ (1024 * 1024)}MB / ${totalSize ~/ (1024 * 1024)}MB to Telegram Cloud...",
-          );
+          onProgress?.call(progress, bytesUploaded, speed, "Uploading");
         },
       );
 
       await journal?.remove(journalKey);
       _transferManager?.completeTransfer(transferId);
-      onProgress?.call(1.0, totalSize, "Done", "🛡️ Verified SHA-256 Checksum!");
 
       if (chunkRecords.isEmpty) {
         throw StateError("Upload failed: No chunks were processed.");
@@ -184,13 +168,13 @@ class VaultStorageService {
         size: totalSize,
         extension: fileExt,
         isFolder: false,
-        isEncrypted: enableEncryption,
+        isEncrypted: true,
+        sha256Checksum: sha256,
         uploadDate: DateTime.now(),
         telegramMessageId: primaryMessageId,
         chunks: chunkRecords,
       );
 
-      HardwareSecurityManager.zeroizeMemory(Uint8List.fromList(masterKey.bytes));
       return newItem;
     } catch (e) {
       _transferManager?.failTransfer(transferId, e.toString());
@@ -243,89 +227,128 @@ class VaultStorageService {
     _transferManager?.removeResumable(key);
   }
 
-  /// Downloads and decrypts an encrypted file from the vault with self-healing checksum verification
+  /// The parts of a file in order. Throws if one is missing, so that nobody gets
+  /// a truncated file.
+  static List<ChunkRecord> _partsOf(DriveItem item) {
+    final parts = [
+      ...?item.chunks,
+      if ((item.chunks ?? const []).isEmpty && item.telegramMessageId != null)
+        ChunkRecord(
+          index: 0,
+          telegramMessageId: item.telegramMessageId!,
+          sha256Hash: "tg_verified",
+          byteLength: item.size,
+        ),
+    ]..sort((a, b) => a.index.compareTo(b.index));
+    if (parts.isEmpty) throw Exception("'${item.name}' has no data in Telegram.");
+    for (int i = 0; i < parts.length; i++) {
+      if (parts[i].index != i) {
+        throw StateError("'${item.name}' is incomplete in Telegram: part ${i + 1} is missing or duplicated.");
+      }
+    }
+    return parts;
+  }
+
+  Future<Uint8List> Function(ChunkRecord) _downloader(DriveItem item, int partCount, String? userPhone) =>
+      (chunk) => _backend.downloadChunk(
+            message: VaultMessageRef(
+              messageId: chunk.telegramMessageId,
+              chatId: chunk.chatId,
+              fileName: item.storedName,
+              partCount: partCount,
+            ),
+            userPhone: userPhone,
+          );
+
+  void Function(double, String) _reportDownload(DriveItem item, String transferId) {
+    _transferManager?.addTransfer(TransferItem(
+      id: transferId,
+      fileName: item.name,
+      totalBytes: item.size,
+      type: TransferType.download,
+      status: TransferStatus.inProgress,
+      isEncrypted: item.isEncrypted,
+      createdAt: DateTime.now(),
+    ));
+    return (progress, speed) => _transferManager?.updateProgress(
+          id: transferId,
+          bytesTransferred: (item.size * progress).toInt(),
+          progress: progress,
+          speed: speed,
+        );
+  }
+
+  static String _downloadId(DriveItem item) => "dl_${DateTime.now().microsecondsSinceEpoch}_${item.name.hashCode}";
+
+  /// Downloads and decrypts a file into memory.
   Future<Uint8List> downloadFile({
     required DriveItem item,
     required enc.Key masterKey,
     List<enc.Key> fallbackKeys = const [],
     String? userPhone,
   }) async {
-    final transferId = "dl_${DateTime.now().millisecondsSinceEpoch}_${item.name.hashCode}";
-
-    _transferManager?.addTransfer(
-      TransferItem(
-        id: transferId,
-        fileName: item.name,
-        totalBytes: item.size,
-        type: TransferType.download,
-        status: TransferStatus.inProgress,
-        isEncrypted: item.isEncrypted,
-        createdAt: DateTime.now(),
-      ),
-    );
-
+    final id = _downloadId(item);
+    final report = _reportDownload(item, id);
     try {
-      final effectiveChunks = (item.chunks != null && item.chunks!.isNotEmpty)
-          ? item.chunks!
-          : (item.telegramMessageId != null
-              ? [
-                  ChunkRecord(
-                    index: 0,
-                    telegramMessageId: item.telegramMessageId!,
-                    sha256Hash: "tg_verified",
-                    byteLength: item.size,
-                  )
-                ]
-              : <ChunkRecord>[]);
-
-      if (effectiveChunks.isEmpty) {
-        throw Exception("File '${item.name}' has no linked Telegram message to download.");
-      }
-
-      final sortedChunks = List<ChunkRecord>.from(effectiveChunks)
-        ..sort((a, b) => a.index.compareTo(b.index));
-      for (int i = 0; i < sortedChunks.length; i++) {
-        if (sortedChunks[i].index != i) {
-          throw StateError(
-            "'${item.name}' is incomplete in Telegram: part ${i + 1} is missing or duplicated.",
-          );
-        }
-      }
-
-      final fileData = await _resumableManager.executeResumableDownload(
-        chunkRecords: sortedChunks,
+      final parts = _partsOf(item);
+      final bytes = await _resumableManager.executeResumableDownload(
+        chunkRecords: parts,
         masterKey: masterKey,
         fallbackKeys: fallbackKeys,
-        downloadFn: (chunk) => _backend.downloadChunk(
-          message: VaultMessageRef(
-            messageId: chunk.telegramMessageId,
-            chatId: chunk.chatId,
-            fileName: item.storedName,
-            partCount: sortedChunks.length,
-          ),
-          userPhone: userPhone,
-        ),
-        onProgress: (progress, speed) {
-          _transferManager?.updateProgress(
-            id: transferId,
-            bytesTransferred: (item.size * progress).toInt(),
-            progress: progress,
-            speed: speed,
-          );
-        },
+        isEncrypted: item.isEncrypted,
+        downloadFn: _downloader(item, parts.length, userPhone),
+        onProgress: report,
       );
-
-      _transferManager?.completeTransfer(transferId);
-      HardwareSecurityManager.zeroizeMemory(Uint8List.fromList(masterKey.bytes));
-      return fileData;
+      _transferManager?.completeTransfer(id);
+      return bytes;
     } catch (e) {
-      _transferManager?.failTransfer(transferId, e.toString());
+      _transferManager?.failTransfer(id, e.toString());
       rethrow;
     }
   }
 
-  Future<List<DriveItem>> syncFiles({String? userPhone}) {
-    return _backend.syncFiles(userPhone: userPhone);
+  /// Like [downloadFile], but delivers one part after the other.
+  Stream<Uint8List> downloadParts({
+    required DriveItem item,
+    required enc.Key masterKey,
+    List<enc.Key> fallbackKeys = const [],
+    String? userPhone,
+  }) async* {
+    final id = _downloadId(item);
+    final report = _reportDownload(item, id);
+    try {
+      final parts = _partsOf(item);
+      yield* _resumableManager.downloadInOrder(
+        chunkRecords: parts,
+        masterKey: masterKey,
+        fallbackKeys: fallbackKeys,
+        isEncrypted: item.isEncrypted,
+        downloadFn: _downloader(item, parts.length, userPhone),
+        onProgress: report,
+      );
+      _transferManager?.completeTransfer(id);
+    } catch (e) {
+      _transferManager?.failTransfer(id, e.toString());
+      rethrow;
+    }
+  }
+
+  Future<VaultScan> scanVault({String? userPhone}) => _backend.scanVault(userPhone: userPhone);
+
+  /// Of [candidates], the files that really are gone from Telegram.
+  Future<List<DriveItem>> confirmDeleted(List<DriveItem> candidates, {String? userPhone}) async {
+    final gone = <DriveItem>[];
+    for (final item in candidates) {
+      final exists = await _backend.messagesExist(
+        messages: [
+          for (final c in item.chunks!)
+            VaultMessageRef(messageId: c.telegramMessageId, chatId: c.chatId, fileName: item.storedName),
+        ],
+        userPhone: userPhone,
+      );
+      if (!exists.contains(true)) gone.add(item);
+    }
+    return gone;
   }
 
   /// Deletes file message(s) permanently from Telegram Cloud
@@ -345,6 +368,7 @@ class VaultStorageService {
     if (userPhone == null || userPhone.isEmpty) {
       throw StateError("User phone is required to create a public share link.");
     }
+    if (!NetworkConfig.hasRelay) throw Exception(NetworkConfig.missingRelayMessage);
 
     final shareKeyBytes = ZeroKnowledgeCrypto.generateSecureSalt(32);
     final shareKeyB64Url = base64UrlEncode(shareKeyBytes).replaceAll('=', '');
@@ -409,6 +433,7 @@ class VaultStorageService {
     required String shareUrl,
     String? userPhone,
   }) async {
+    if (!NetworkConfig.hasRelay) return false;
     try {
       final parsed = Uri.tryParse(shareUrl);
       if (parsed == null || parsed.pathSegments.isEmpty) return false;
@@ -451,34 +476,54 @@ class VaultStorageService {
     }
   }
 
-  /// Fetches and decrypts the latest vault manifest from Telegram
-  Future<SecureVaultManifest?> fetchLedgerFromTelegram({
+  /// Reads the newest file list in Telegram that [masterKey] opens. Throws if
+  /// Telegram cannot be reached.
+  Future<CloudList> readCloudList({
     required enc.Key masterKey,
     List<enc.Key> fallbackKeys = const [],
     String? userPhone,
   }) async {
-    try {
-      final bytes = await _backend.fetchManifest(userPhone: userPhone);
-      if (bytes == null || bytes.isEmpty) return null;
-
-      try {
-        return SecureVaultManifest.importEncryptedManifest(
-          envelopeBytes: bytes,
-          masterKey: masterKey,
-        );
-      } catch (_) {
-        for (final altKey in fallbackKeys) {
-          try {
-            return SecureVaultManifest.importEncryptedManifest(
-              envelopeBytes: bytes,
-              masterKey: altKey,
-            );
-          } catch (_) {}
+    // Older app versions did not notice a mistyped passphrase and could put an
+    // unreadable list on top of the good ones.
+    for (int skip = 0; skip < 5; skip++) {
+      final envelope = await _backend.fetchManifest(skip: skip, userPhone: userPhone);
+      if (envelope == null) return skip == 0 ? const CloudList.none() : const CloudList.locked();
+      for (final key in [masterKey, ...fallbackKeys]) {
+        try {
+          final manifest = SecureVaultManifest.importEncryptedManifest(envelopeBytes: envelope, masterKey: key);
+          return CloudList.opened(manifest, isCurrent: skip == 0 && key == masterKey);
+        } on SecurityException {
+          continue;
         }
-        return null;
       }
-    } catch (_) {
-      return null;
     }
+    return const CloudList.locked();
   }
+
+  /// Whether a passphrase was already chosen for this vault, on any device.
+  Future<bool> hasCloudList({String? userPhone}) async =>
+      await _backend.fetchManifest(userPhone: userPhone) != null;
+}
+
+/// The file list found in Telegram.
+class CloudList {
+  final SecureVaultManifest? manifest;
+
+  /// There are lists, but the passphrase opens none of them.
+  final bool isLocked;
+
+  /// False if a readable list should be written on top.
+  final bool isCurrent;
+
+  const CloudList.none()
+      : manifest = null,
+        isLocked = false,
+        isCurrent = false;
+
+  const CloudList.locked()
+      : manifest = null,
+        isLocked = true,
+        isCurrent = false;
+
+  const CloudList.opened(SecureVaultManifest this.manifest, {required this.isCurrent}) : isLocked = false;
 }

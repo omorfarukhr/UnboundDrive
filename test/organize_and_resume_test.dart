@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:unbounddrive/core/security/hardware_security_manager.dart';
 import 'package:unbounddrive/core/security/isolate_crypto_worker.dart';
 import 'package:unbounddrive/core/transfers/upload_journal.dart';
+import 'package:unbounddrive/core/transfers/upload_source.dart';
 import 'package:unbounddrive/features/drive/data/vault_storage_service.dart';
 import 'package:unbounddrive/features/drive/domain/models/drive_item.dart';
 import 'package:unbounddrive/features/drive/presentation/controllers/drive_controller.dart';
@@ -67,7 +68,7 @@ void main() {
     final key = await vaultKey();
     for (final name in names) {
       await service.uploadFile(
-          fileName: name, fileBytes: Uint8List.fromList(name.codeUnits), sha256: 'x', masterKey: key);
+          source: MemorySource(name: name, bytes: Uint8List.fromList(name.codeUnits)), masterKey: key);
     }
     final device = Device(vault);
     await device.drive.loadAccountFiles(phone);
@@ -182,12 +183,9 @@ void main() {
       vault.failAfter = parts;
       await expectLater(
         serviceFor(vault).uploadFile(
-          fileName: 'film.mkv',
-          fileBytes: bytes,
-          sha256: hash,
+          source: await FileSource.open(source.path),
           masterKey: key,
           journal: await UploadJournal.open(phone: phone, key: key),
-          localPath: source.path,
           userPhone: phone,
         ),
         throwsException,
@@ -209,7 +207,7 @@ void main() {
       await device.drive.resumeUpload(key, masterPassword: passphrase, userPhone: phone);
       expect(vault.uploads, 6);
       expect(device.transfers.where((t) => t.canResume), isEmpty);
-      final synced = await vault.syncFiles();
+      final synced = vault.files;
       expect(synced.single.chunks!.length, 6);
       final fresh = serviceFor(vault);
       expect(await fresh.downloadFile(item: synced.single, masterKey: await vaultKey()), bytes);

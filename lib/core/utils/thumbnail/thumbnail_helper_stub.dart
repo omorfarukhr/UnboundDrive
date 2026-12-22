@@ -1,4 +1,3 @@
-import 'dart:typed_data';
 import 'package:flutter/services.dart';
 
 const _channel = MethodChannel('app.unbounddrive/video_thumbnail');

@@ -63,6 +63,16 @@ class HardwareSecurityManager {
     return await _storage.read(key: key);
   }
 
+  /// A random key for data that only this device needs to read.
+  static Future<Uint8List> deviceKey() async {
+    const name = "ubd_device_key";
+    final stored = await _storage.read(key: name);
+    if (stored != null) return base64Decode(stored);
+    final key = ZeroKnowledgeCrypto.generateSecureSalt(32);
+    await _storage.write(key: name, value: base64Encode(key));
+    return key;
+  }
+
   // ---------------------------------------------------------------------------
   // Security key: the saved passphrase is encrypted with an answer only the
   // YubiKey can give. The passphrase itself still opens the vault, so a lost key

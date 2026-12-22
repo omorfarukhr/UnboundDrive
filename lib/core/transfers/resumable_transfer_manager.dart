@@ -3,6 +3,7 @@ import 'package:encrypt/encrypt.dart' as enc;
 import '../network/circuit_breaker.dart';
 import '../network/load_balanced_transfer_pool.dart';
 import '../security/isolate_crypto_worker.dart';
+import '../security/zero_knowledge_crypto.dart';
 
 /// Where Telegram stored an uploaded chunk
 class UploadedMessage {
@@ -96,14 +97,14 @@ class ResumableTransferManager {
   /// Uploads the chunks that are not in [completed] yet. [onChunkDone] is called
   /// after each one, so the caller can remember it for a later resume.
   Future<List<ChunkRecord>> executeResumableUpload({
-    required List<Uint8List> rawChunks,
+    required int totalChunks,
+    required Future<Uint8List> Function(int index) readChunk,
     required enc.Key masterKey,
     required Future<UploadedMessage> Function(int chunkIndex, Uint8List encryptedData, String hash) uploadFn,
     Map<int, ChunkRecord> completed = const {},
     void Function(Map<int, ChunkRecord> completed)? onChunkDone,
     void Function(double progress, int bytesUploaded, String speed)? onProgress,
   }) async {
-    final totalChunks = rawChunks.length;
     final done = {...completed};
     final resumedBytes = done.values.fold<int>(0, (sum, c) => sum + c.byteLength);
 
@@ -118,12 +119,12 @@ class ResumableTransferManager {
     }
 
     // Process remaining chunks through the load-balanced worker pool
-    final missingChunks = missingIndices.map((idx) => rawChunks[idx]).toList();
-
+    // Each worker reads its own part, so only a few parts are in memory at a time
     await _pool.processChunks<void>(
-      chunks: missingChunks,
-      task: (slotIndex, chunkBytes) async {
+      chunks: List.filled(missingIndices.length, Uint8List(0)),
+      task: (slotIndex, _) async {
         final originalIndex = missingIndices[slotIndex];
+        final chunkBytes = await readChunk(originalIndex);
 
         // Background isolate: Calculate SHA-256 hash & encrypt chunk
         final hash = await IsolateCryptoWorker.computeSha256Checksum(chunkBytes);
@@ -154,13 +155,10 @@ class ResumableTransferManager {
             0,
             (sum, item) => sum + item.byteLength,
           );
-          final elapsedSec = stopwatch.elapsedMilliseconds / 1000.0;
-          final speedMb = elapsedSec > 0 ? ((completedBytes - resumedBytes) / (1024 * 1024)) / elapsedSec : 0.0;
-
           onProgress(
             done.length / totalChunks,
             completedBytes,
-            "${speedMb.toStringAsFixed(1)} MB/s",
+            formatSpeed(completedBytes - resumedBytes, stopwatch.elapsed),
           );
         }
       },
@@ -187,117 +185,124 @@ class ResumableTransferManager {
         bytes[3] == 0x31; // '1'
   }
 
-  /// Downloads chunks with self-healing verification: corrupt chunks are automatically re-fetched
+  /// Fetches, decrypts and verifies one part. Tries again after network errors.
+  Future<Uint8List> _fetchChunk(
+    ChunkRecord record,
+    List<Uint8List> keys,
+    bool isEncrypted,
+    Future<Uint8List> Function(ChunkRecord chunk) downloadFn,
+  ) async {
+    for (int attempt = 1;; attempt++) {
+      try {
+        final received = await _circuitBreaker.execute(() => downloadFn(record));
+        final plaintext = await _open(received, record, keys, isEncrypted);
+        if (record.hasRealHash) {
+          final hash = await IsolateCryptoWorker.computeSha256Checksum(plaintext);
+          if (hash.toLowerCase() != record.sha256Hash.toLowerCase()) {
+            throw StateError("SHA-256 integrity mismatch on chunk ${record.index}");
+          }
+        }
+        return plaintext;
+      } on _CannotOpen {
+        rethrow; // downloading it again would not help
+      } catch (_) {
+        if (attempt >= 3) rethrow;
+        await Future<void>.delayed(CircuitBreaker.calculateExponentialBackoff(attempt));
+      }
+    }
+  }
+
+  static Future<Uint8List> _open(
+    Uint8List received,
+    ChunkRecord record,
+    List<Uint8List> keys,
+    bool isEncrypted,
+  ) async {
+    if (!_isUbdEnvelope(received)) {
+      if (!isEncrypted) return received; // put into the channel with a normal Telegram app
+      throw _CannotOpen(
+        "This file should be encrypted but is not. It may have been replaced, so it is not opened.",
+      );
+    }
+    for (final key in keys) {
+      try {
+        return await IsolateCryptoWorker.openEnvelope(envelopeBytes: received, keyBytes: key);
+      } on SecurityException {
+        continue;
+      }
+    }
+    throw _CannotOpen("Decryption failed for chunk ${record.index}. Please verify your Vault Passphrase.");
+  }
+
+  /// Downloads all parts in parallel and joins them in memory.
   Future<Uint8List> executeResumableDownload({
     required List<ChunkRecord> chunkRecords,
     required enc.Key masterKey,
     List<enc.Key> fallbackKeys = const [],
+    bool isEncrypted = true,
     required Future<Uint8List> Function(ChunkRecord chunk) downloadFn,
     void Function(double progress, String speed)? onProgress,
   }) async {
-    final totalChunks = chunkRecords.length;
-    final decryptedChunks = List<Uint8List?>.filled(totalChunks, null);
-    final keyBytes = Uint8List.fromList(masterKey.bytes);
-    final fallbackKeyBytesList = fallbackKeys.map((k) => Uint8List.fromList(k.bytes)).toList();
-    final stopwatch = Stopwatch()..start();
-    int completedCount = 0;
-
-    // Parallel fetch with LoadBalancedTransferPool
-    final dummyChunks = List<Uint8List>.generate(totalChunks, (_) => Uint8List(0));
-
-    await _pool.processChunks<void>(
-      chunks: dummyChunks,
+    final keys = _keyBytes([masterKey, ...fallbackKeys]);
+    final speed = _SpeedMeter();
+    int finished = 0;
+    final parts = await _pool.processChunks<Uint8List>(
+      chunks: List.filled(chunkRecords.length, Uint8List(0)),
       task: (index, _) async {
-        final record = chunkRecords[index];
-        int retries = 0;
-        const maxRetries = 3;
-
-        while (true) {
-          try {
-            // Fetch chunk from Telegram
-            final encryptedBytes = await _circuitBreaker.execute(() => downloadFn(record));
-
-            Uint8List plaintext;
-            if (_isUbdEnvelope(encryptedBytes)) {
-              Uint8List? decrypted;
-              Object? lastCryptoErr;
-
-              try {
-                decrypted = await IsolateCryptoWorker.openEnvelope(
-                  envelopeBytes: encryptedBytes,
-                  keyBytes: keyBytes,
-                );
-              } catch (e) {
-                lastCryptoErr = e;
-              }
-
-              if (decrypted == null && fallbackKeyBytesList.isNotEmpty) {
-                for (final altKeyBytes in fallbackKeyBytesList) {
-                  try {
-                    decrypted = await IsolateCryptoWorker.openEnvelope(
-                      envelopeBytes: encryptedBytes,
-                      keyBytes: altKeyBytes,
-                    );
-                    break;
-                  } catch (_) {}
-                }
-              }
-
-              if (decrypted == null) {
-                throw StateError(
-                  "Decryption failed for chunk ${record.index} (${lastCryptoErr ?? 'Invalid key'}). "
-                  "Please verify your Vault Passphrase.",
-                );
-              }
-              plaintext = decrypted;
-            } else {
-              // Direct unencrypted Telegram file (uploaded outside UnboundDrive encryption)
-              plaintext = encryptedBytes;
-            }
-
-            // Strictly verify SHA-256 only when record holds a real 64-char SHA-256 digest
-            if (record.hasRealHash) {
-              final calculatedHash = await IsolateCryptoWorker.computeSha256Checksum(plaintext);
-              if (calculatedHash.toLowerCase() != record.sha256Hash.toLowerCase()) {
-                throw StateError("SHA-256 integrity mismatch on chunk ${record.index}");
-              }
-            }
-
-            decryptedChunks[index] = plaintext;
-            completedCount++;
-
-            if (onProgress != null) {
-              final elapsedSec = stopwatch.elapsedMilliseconds / 1000.0;
-              final speedMb = elapsedSec > 0 ? (completedCount * 2.0) / elapsedSec : 0.0;
-              onProgress(completedCount / totalChunks, "${speedMb.toStringAsFixed(1)} MB/s");
-            }
-            break;
-          } catch (e) {
-            final errStr = e.toString();
-            // Do not retry wrong-passphrase decryption errors on network
-            if (errStr.contains("Decryption failed")) {
-              rethrow;
-            }
-            retries++;
-            if (retries >= maxRetries) {
-              rethrow;
-            }
-            await Future.delayed(CircuitBreaker.calculateExponentialBackoff(retries));
-          }
-        }
+        final part = await _fetchChunk(chunkRecords[index], keys, isEncrypted, downloadFn);
+        finished++;
+        onProgress?.call(finished / chunkRecords.length, speed.add(part.length));
+        return part;
       },
     );
-
-    // Reassemble full file
     final builder = BytesBuilder(copy: false);
-    for (int i = 0; i < totalChunks; i++) {
-      final chunk = decryptedChunks[i];
-      if (chunk == null) {
-        throw StateError("Download failed: Missing chunk index $i");
-      }
-      builder.add(chunk);
-    }
-
-    return builder.toBytes();
+    parts.forEach(builder.add);
+    return builder.takeBytes();
   }
+
+  /// Delivers the parts in order, one at a time, for files that do not fit in memory.
+  Stream<Uint8List> downloadInOrder({
+    required List<ChunkRecord> chunkRecords,
+    required enc.Key masterKey,
+    List<enc.Key> fallbackKeys = const [],
+    bool isEncrypted = true,
+    required Future<Uint8List> Function(ChunkRecord chunk) downloadFn,
+    void Function(double progress, String speed)? onProgress,
+  }) async* {
+    final keys = _keyBytes([masterKey, ...fallbackKeys]);
+    final speed = _SpeedMeter();
+    for (int i = 0; i < chunkRecords.length; i++) {
+      final part = await _fetchChunk(chunkRecords[i], keys, isEncrypted, downloadFn);
+      yield part;
+      onProgress?.call((i + 1) / chunkRecords.length, speed.add(part.length));
+    }
+  }
+
+  static List<Uint8List> _keyBytes(List<enc.Key> keys) => [for (final k in keys) Uint8List.fromList(k.bytes)];
+}
+
+/// The data arrived but cannot be opened.
+class _CannotOpen extends StateError {
+  _CannotOpen(super.message);
+
+  @override
+  String toString() => message;
+}
+
+class _SpeedMeter {
+  final Stopwatch _watch = Stopwatch()..start();
+  int _bytes = 0;
+
+  String add(int bytes) {
+    _bytes += bytes;
+    return formatSpeed(_bytes, _watch.elapsed);
+  }
+}
+
+String formatSpeed(int bytes, Duration elapsed) {
+  if (elapsed.inMilliseconds == 0) return "";
+  final mbPerSecond = bytes / (1024 * 1024) / (elapsed.inMilliseconds / 1000);
+  return mbPerSecond >= 1
+      ? "${mbPerSecond.toStringAsFixed(1)} MB/s"
+      : "${(mbPerSecond * 1024).toStringAsFixed(0)} KB/s";
 }

@@ -9,6 +9,9 @@ class VaultPassphraseDialog extends StatefulWidget {
   final String subtitle;
   final bool isSetup;
 
+  /// Tells whether a passphrase opens the vault. Throws if that is unknown.
+  final Future<bool> Function(String passphrase)? check;
+
   /// Account whose saved passphrase is locked with a security key, if any.
   final String? lockedPhone;
 
@@ -18,7 +21,10 @@ class VaultPassphraseDialog extends StatefulWidget {
     this.subtitle = "Enter your personal Vault Passphrase to encrypt & decrypt files locally on this device.",
     this.isSetup = false,
     this.lockedPhone,
+    this.check,
   });
+
+  static const int minimumLength = 10;
 
   static Future<String?> prompt(
     BuildContext context, {
@@ -26,6 +32,7 @@ class VaultPassphraseDialog extends StatefulWidget {
     String? subtitle,
     bool isSetup = false,
     String? phone,
+    Future<bool> Function(String passphrase)? check,
   }) async {
     final canUseKey =
         !isSetup && SecurityKey.isSupported && await HardwareSecurityManager.isLockedWithSecurityKey(phone);
@@ -37,10 +44,12 @@ class VaultPassphraseDialog extends StatefulWidget {
         title: title ?? (isSetup ? "Create Vault Passphrase" : "Unlock Your Vault"),
         subtitle: subtitle ??
             (isSetup
-                ? "Because UnboundDrive is open-source & Zero-Knowledge, only this passphrase can decrypt your files across devices. Never share it."
+                ? "Your files are encrypted with this passphrase. Use a long one, for example five random words, and "
+                    "write it down. If you forget it, nobody can recover your files."
                 : "Enter your Vault Passphrase to decrypt your files."),
         isSetup: isSetup,
         lockedPhone: canUseKey ? phone : null,
+        check: check,
       ),
     );
   }
@@ -53,6 +62,7 @@ class _VaultPassphraseDialogState extends State<VaultPassphraseDialog> {
   final _passController = TextEditingController();
   final _confirmController = TextEditingController();
   bool _obscure = true;
+  bool _checking = false;
   String? _error;
 
   @override
@@ -68,7 +78,7 @@ class _VaultPassphraseDialogState extends State<VaultPassphraseDialog> {
         context,
         () => HardwareSecurityManager.unlockWithSecurityKey(widget.lockedPhone),
       );
-      if (passphrase != null && mounted) Navigator.of(context).pop(passphrase);
+      if (passphrase != null) await _finish(passphrase);
     } catch (e) {
       if (mounted) setState(() => _error = "$e");
     }
@@ -76,19 +86,40 @@ class _VaultPassphraseDialogState extends State<VaultPassphraseDialog> {
 
   void _submit() {
     final pass = _passController.text;
-    if (pass.length < 4) {
-      setState(() => _error = "Passphrase must be at least 4 characters.");
-      return;
+    if (pass.isEmpty) {
+      setState(() => _error = "Enter your passphrase.");
+    } else if (widget.isSetup && pass.length < VaultPassphraseDialog.minimumLength) {
+      setState(() => _error = "Use at least ${VaultPassphraseDialog.minimumLength} characters.");
+    } else if (widget.isSetup && _confirmController.text != pass) {
+      setState(() => _error = "The two passphrases are not the same.");
+    } else {
+      _finish(pass);
     }
-    if (widget.isSetup && _confirmController.text.isNotEmpty && _confirmController.text != pass) {
-      setState(() => _error = "Passphrases do not match.");
-      return;
+  }
+
+  Future<void> _finish(String passphrase) async {
+    if (_checking) return;
+    setState(() {
+      _checking = true;
+      _error = null;
+    });
+    String? problem;
+    try {
+      if (!await (widget.check?.call(passphrase) ?? Future.value(true))) {
+        problem = "This passphrase does not open your vault. Please check it for typos.";
+      }
+    } catch (_) {
+      problem = "Telegram could not be reached to check the passphrase. Please try again.";
     }
-    if (widget.isSetup && _confirmController.text.isEmpty) {
-      setState(() => _error = "Please confirm your passphrase.");
-      return;
+    if (!mounted) return;
+    if (problem == null) {
+      Navigator.of(context).pop(passphrase);
+    } else {
+      setState(() {
+        _checking = false;
+        _error = problem;
+      });
     }
-    Navigator.of(context).pop(pass);
   }
 
   @override
@@ -172,12 +203,14 @@ class _VaultPassphraseDialogState extends State<VaultPassphraseDialog> {
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.of(context).pop(null),
+          onPressed: _checking ? null : () => Navigator.of(context).pop(null),
           child: const Text("Cancel", style: TextStyle(color: AppColors.textMuted)),
         ),
         ElevatedButton(
-          onPressed: _submit,
-          child: Text(widget.isSetup ? "Save Passphrase" : "Unlock"),
+          onPressed: _checking ? null : _submit,
+          child: _checking
+              ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+              : Text(widget.isSetup ? "Save Passphrase" : "Unlock"),
         ),
       ],
     );

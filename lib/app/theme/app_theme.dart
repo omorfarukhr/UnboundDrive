@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
 import 'app_colors.dart';
 
 class AppTheme {
@@ -7,6 +6,7 @@ class AppTheme {
     return ThemeData(
       useMaterial3: true,
       brightness: Brightness.dark,
+      fontFamily: 'Inter',
       scaffoldBackgroundColor: AppColors.darkBg,
       colorScheme: const ColorScheme.dark(
         primary: AppColors.primary,
@@ -16,25 +16,29 @@ class AppTheme {
         onPrimary: Colors.white,
         onSurface: AppColors.textLight,
       ),
-      textTheme: GoogleFonts.interTextTheme(ThemeData.dark().textTheme).copyWith(
-        displayLarge: GoogleFonts.plusJakartaSans(
+      textTheme: ThemeData.dark().textTheme.apply(fontFamily: 'Inter').copyWith(
+        displayLarge: const TextStyle(
+          fontFamily: 'PlusJakartaSans',
           fontSize: 32,
           fontWeight: FontWeight.bold,
           color: AppColors.textLight,
           letterSpacing: -0.5,
         ),
-        headlineMedium: GoogleFonts.plusJakartaSans(
+        headlineMedium: const TextStyle(
+          fontFamily: 'PlusJakartaSans',
           fontSize: 22,
           fontWeight: FontWeight.w700,
           color: AppColors.textLight,
           letterSpacing: -0.3,
         ),
-        titleMedium: GoogleFonts.inter(
+        titleMedium: const TextStyle(
+          fontFamily: 'Inter',
           fontSize: 16,
           fontWeight: FontWeight.w600,
           color: AppColors.textLight,
         ),
-        bodyMedium: GoogleFonts.inter(
+        bodyMedium: const TextStyle(
+          fontFamily: 'Inter',
           fontSize: 14,
           color: AppColors.textMuted,
         ),
@@ -78,7 +82,7 @@ class AppTheme {
           elevation: 0,
           padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-          textStyle: GoogleFonts.inter(fontSize: 15, fontWeight: FontWeight.w600),
+          textStyle: const TextStyle(fontFamily: 'Inter', fontSize: 15, fontWeight: FontWeight.w600),
         ),
       ),
     );

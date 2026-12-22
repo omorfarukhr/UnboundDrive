@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:unbounddrive/core/telegram/http_bridge_backend.dart';
@@ -12,7 +11,8 @@ const vaultChat = -1001;
 /// Telegram in memory: keeps what is sent and can go offline.
 class FakeVault extends HttpBridgeBackend {
   final messages = <int, (VaultMessage, Uint8List)>{};
-  Uint8List? manifest;
+  final manifests = <Uint8List>[];
+  bool offline = false;
   int _nextId = 1;
   int uploads = 0;
 
@@ -60,30 +60,47 @@ class FakeVault extends HttpBridgeBackend {
       _find(message)?.$2 ?? (throw Exception("404"));
 
   @override
-  Future<List<bool>> messagesExist({required List<VaultMessageRef> messages, String? userPhone}) async =>
-      [for (final ref in messages) _find(ref) != null];
+  Future<List<bool>> messagesExist({required List<VaultMessageRef> messages, String? userPhone}) async {
+    _needConnection();
+    return [for (final ref in messages) _find(ref) != null];
+  }
 
   @override
   Future<bool> deleteMessages({required List<VaultMessageRef> messages, String? userPhone}) async {
+    if (offline) return false;
     for (final ref in messages) {
       if (_find(ref) != null) this.messages.remove(toServerMessageId(ref.messageId));
     }
     return true;
   }
 
+  List<DriveItem> get files => groupVaultMessages(messages.values.map((m) => m.$1));
+
+  void _needConnection() {
+    if (offline) throw Exception("offline");
+  }
+
   @override
-  Future<List<DriveItem>> syncFiles({String? userPhone}) async =>
-      groupVaultMessages(messages.values.map((m) => m.$1));
+  Future<VaultScan> scanVault({String? userPhone}) async {
+    _needConnection();
+    return VaultScan(
+      messages: [for (final m in messages.values) m.$1],
+      chats: [ChatScan(chatId: vaultChat, messageIds: {...messages.keys, _nextId - 1}, complete: true)],
+    );
+  }
 
   @override
   Future<bool> syncManifest({required Uint8List manifestEnvelope, String? userPhone}) async {
-    if (manifestOffline) return false;
-    manifest = manifestEnvelope;
+    if (manifestOffline || offline) return false;
+    manifests.insert(0, manifestEnvelope);
     return true;
   }
 
   @override
-  Future<Uint8List?> fetchManifest({String? userPhone}) async => manifest;
+  Future<Uint8List?> fetchManifest({int skip = 0, String? userPhone}) async {
+    _needConnection();
+    return manifests.elementAtOrNull(skip);
+  }
 }
 
 /// Gives the app a real, temporary documents folder.

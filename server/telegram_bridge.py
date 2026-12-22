@@ -1,6 +1,7 @@
 import os
 import sys
 import re
+import ssl
 import io
 import json
 import time
@@ -9,7 +10,7 @@ import hashlib
 import secrets
 import argparse
 import urllib.parse
-from datetime import datetime
+from datetime import date, datetime
 
 # Ensure UTF-8 output on Windows console so emojis in user names never cause UnicodeEncodeError
 if sys.platform == "win32":
@@ -37,12 +38,14 @@ UPLOAD_SEMAPHORE = asyncio.Semaphore(8)
 
 TOKENS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bridge_tokens.json")
 
+TOKEN_IDLE_DAYS = 90
+
 class TokenStore:
     """Login tokens handed to the app. Only their hashes are stored, so a leaked file cannot be used to log in."""
 
     def __init__(self, path: str):
         self.path = path
-        self._tokens = None  # sha256(token) -> {"phone", "created_at"}
+        self._tokens = None  # sha256(token) -> {"phone", "last_used"}
 
     @staticmethod
     def _hash(token: str) -> str:
@@ -68,14 +71,26 @@ class TokenStore:
 
     def issue(self, phone: str) -> str:
         token = secrets.token_urlsafe(32)
-        self._load()[self._hash(token)] = {"phone": phone, "created_at": datetime.now().isoformat()}
+        self._load()[self._hash(token)] = {"phone": phone, "last_used": date.today().isoformat()}
         self._save()
         return token
 
     def phone_for(self, token: str):
         # Looked up by hash, so response times reveal nothing about valid tokens
-        entry = self._load().get(self._hash(token)) if token else None
-        return entry["phone"] if entry else None
+        key = self._hash(token) if token else None
+        entry = self._load().get(key)
+        if not entry:
+            return None
+        today = date.today()
+        last_used = date.fromisoformat(entry.get("last_used") or entry["created_at"][:10])
+        if (today - last_used).days > TOKEN_IDLE_DAYS:
+            del self._tokens[key]
+            self._save()
+            return None
+        if entry.get("last_used") != today.isoformat():
+            entry["last_used"] = today.isoformat()
+            self._save()
+        return entry["phone"]
 
     def revoke_all(self, phone: str):
         self._tokens = {h: e for h, e in self._load().items() if e["phone"] != phone}
@@ -486,9 +501,7 @@ async def find_vault_message(phone, client, message_id: int, chat_id, file_name:
             continue
         try:
             msg = await client.get_messages(chat, ids=message_id)
-        except errors.FloodWaitError:
-            raise
-        except Exception as e:
+        except ValueError as e:  # the chat is gone. Other errors say nothing about the message
             print(f"[Telegram Bridge] Lookup of {message_id} in {chat} failed: {e}", flush=True)
             continue
         if is_vault_file(msg) if chat_id is not None else message_holds_file(msg, file_name):
@@ -703,12 +716,16 @@ async def handle_vault_sync(request):
 
         chats = await vault_chat_ids(phone, client)
         messages = []
+        scans = []
         for chat in chats:
             # The vault must be read in full or multi-part files look incomplete.
             # Saved Messages can hold years of unrelated chat, so only its recent part.
             limit = 500 if chat == chats[-1] else 5000
+            seen = []
+            complete = False
             try:
                 async for msg in client.iter_messages(chat, limit=limit, wait_time=0):
+                    seen.append(msg.id)
                     if not msg.file:
                         continue
                     caption = msg.message or ""
@@ -723,14 +740,17 @@ async def handle_vault_sync(request):
                         "size": msg.file.size or 0,
                         "date": msg.date.isoformat(),
                     })
+                complete = len(seen) < limit
             except errors.UnauthorizedError:
                 raise
             except Exception as e:
                 print(f"[Telegram Bridge] Sync scan notice for {chat}: {e}", flush=True)
+            # Lets the app notice files that were deleted on another device
+            scans.append({"chat_id": chat, "message_ids": seen, "complete": complete})
 
         # The app groups messages into files, with the same rules as on the phone
         print(f"[Telegram Bridge] Sync found {len(messages)} vault message(s) for {phone}", flush=True)
-        return web.json_response({"status": "ok", "messages": messages}, headers=get_cors_headers())
+        return web.json_response({"status": "ok", "messages": messages, "chats": scans}, headers=get_cors_headers())
 
     except errors.UnauthorizedError:  # the user ended this session from another Telegram app
         return error_response("Unauthorized.", 401)
@@ -973,6 +993,18 @@ async def handle_share_chunk_download(request):
     except Exception as e:
         return web.json_response({"status": "error", "message": str(e)}, status=500, headers=get_cors_headers())
 
+MANIFEST_TAG = "#unbound_manifest_v1"
+KEPT_MANIFESTS = 5
+
+async def manifest_messages(phone, client):
+    """The latest file lists of all vault channels, newest first."""
+    found = []
+    for chat in await vault_chat_ids(phone, client):
+        async for msg in client.iter_messages(chat, limit=20, search=MANIFEST_TAG):
+            if msg.media and (msg.message or "").strip() == MANIFEST_TAG:
+                found.append(msg)
+    return sorted(found, key=lambda m: (m.date, m.id), reverse=True)
+
 async def handle_sync_manifest(request):
     phone, client = get_client_for_request(request)
 
@@ -991,13 +1023,17 @@ async def handle_sync_manifest(request):
         msg = await client.send_file(
             dest,
             file=file_obj,
-            caption="#unbound_manifest_v1",
+            caption=MANIFEST_TAG,
+            parse_mode=None,
             force_document=True,
         )
         try:
-            await client.pin_message(dest, msg.id, notify=False)
-        except Exception:
-            pass
+            # Every change adds a list, so old ones would pile up in the channel
+            old = [m.id for m in await manifest_messages(phone, client) if m.chat_id == msg.chat_id][KEPT_MANIFESTS:]
+            if old:
+                await client.delete_messages(msg.chat_id, old)
+        except Exception as e:
+            print(f"[Telegram Bridge] Old file lists were not removed: {e}", flush=True)
 
         return web.json_response({"status": "ok", "message_id": msg.id}, headers=get_cors_headers())
     except Exception as e:
@@ -1011,15 +1047,13 @@ async def handle_get_manifest(request):
         if not await client.is_user_authorized():
             return web.json_response({"status": "error", "message": "Unauthorized."}, status=401, headers=get_cors_headers())
 
-        channel_id = await resolve_vault_channel(phone, client)
-        dest = channel_id or "me"
-        messages = await client.get_messages(dest, limit=10, search="#unbound_manifest_v1")
+        skip = request.query.get("skip", "0")
+        messages = (await manifest_messages(phone, client))[int(skip) if skip.isdigit() else 0:]
         if not messages:
             return web.json_response({"status": "not_found"}, status=404, headers=get_cors_headers())
 
-        latest_msg = messages[0]
         buffer = io.BytesIO()
-        await client.download_media(latest_msg, file=buffer)
+        await client.download_media(messages[0], file=buffer)
         buffer.seek(0)
 
         return web.Response(
@@ -1106,12 +1140,23 @@ if __name__ == "__main__":
         "--lan", action="store_true",
         help="accept connections from other devices. Needed for share links and for sharing from a phone",
     )
-    host = "0.0.0.0" if parser.parse_args().lan else "127.0.0.1"
+    parser.add_argument("--tls-cert", help="certificate file, to serve HTTPS directly. Needs --tls-key as well")
+    parser.add_argument("--tls-key", help="private key file for --tls-cert")
+    args = parser.parse_args()
+    if bool(args.tls_cert) != bool(args.tls_key):
+        parser.error("--tls-cert and --tls-key belong together")
+    tls = None
+    if args.tls_cert:
+        tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        tls.load_cert_chain(args.tls_cert, args.tls_key)
+    host = "0.0.0.0" if args.lan else "127.0.0.1"
     print("==================================================")
     print("  [+] UnboundDrive Scalable MTProto Bridge v2.5  ")
     print("  [*] Auto-Reconnect & Fault-Tolerant Session     ")
-    print(f"  [*] Listening on http://{host}:8086")
+    print(f"  [*] Listening on {'https' if tls else 'http'}://{host}:8086")
+    if API_ID == 2040:
+        print("  [!] Using the API ID of Telegram Desktop. Get your own, see README.md.")
     if host == "127.0.0.1":
         print("  [*] Only this PC can connect. Start with --lan to use share links or a phone.")
     print("==================================================")
-    web.run_app(create_app(), host=host, port=8086)
+    web.run_app(create_app(), host=host, port=8086, ssl_context=tls)
