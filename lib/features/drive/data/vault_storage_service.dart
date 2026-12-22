@@ -14,6 +14,7 @@ import '../../../../core/telegram/bridge_session.dart';
 import '../../../../core/telegram/telegram_backend.dart';
 import '../../../../core/telegram/vault_messages.dart';
 import '../../../../core/transfers/resumable_transfer_manager.dart';
+import '../../../../core/transfers/upload_journal.dart';
 import '../../../../core/utils/file_chunker.dart';
 import '../../transfers/data/transfer_manager.dart';
 import '../../transfers/domain/models/transfer_item.dart';
@@ -24,10 +25,17 @@ class VaultStorageService {
   final ResumableTransferManager _resumableManager;
   final TelegramVaultBackend _backend;
 
+  /// Files up to this size are one Telegram file, larger ones are split into
+  /// parts of [partSize].
+  final int singlePartLimit;
+  final int partSize;
+
   VaultStorageService({
     TransferManager? transferManager,
     ResumableTransferManager? resumableManager,
     TelegramVaultBackend? backend,
+    this.singlePartLimit = 50 * 1024 * 1024,
+    this.partSize = 20 * 1024 * 1024,
   })  : _transferManager = transferManager,
         _resumableManager = resumableManager ??
             ResumableTransferManager(
@@ -38,21 +46,27 @@ class VaultStorageService {
 
   void resetCircuitBreaker() => _resumableManager.resetCircuitBreaker();
 
-  /// Uploads and encrypts a file to the Telegram private vault channel with full fault tolerance
+  /// Encrypts and uploads a file. With a [journal], an interrupted upload of the
+  /// same file continues after its last finished part.
   Future<DriveItem> uploadFile({
     required String fileName,
     required Uint8List fileBytes,
+    required String sha256,
     required enc.Key masterKey,
-    required int channelId,
+    UploadJournal? journal,
+    String? folderId,
+    String? localPath,
     String? userPhone,
     bool enableEncryption = true,
     void Function(double progress, int bytesUploaded, String speed, String stage)? onProgress,
   }) async {
     final transferId = "tx_${DateTime.now().millisecondsSinceEpoch}_${fileName.hashCode}";
-    final uploadId = DateTime.now().microsecondsSinceEpoch.toRadixString(36);
     final totalSize = fileBytes.length;
     final fileExt = fileName.contains('.') ? fileName.split('.').last : '';
+    final chunkSize = totalSize <= singlePartLimit ? totalSize : partSize;
+    final journalKey = PendingUpload.keyFor(fileName, chunkSize, sha256);
 
+    _transferManager?.removeResumable(journalKey);
     onProgress?.call(0.15, 0, "4.8 MB/s", "🔐 Zero-Knowledge AES-256-EtM encryption...");
 
     _transferManager?.addTransfer(
@@ -64,37 +78,50 @@ class VaultStorageService {
         status: TransferStatus.inProgress,
         isEncrypted: enableEncryption,
         createdAt: DateTime.now(),
+        resumeKey: journal == null ? null : journalKey,
       ),
     );
 
     try {
-      // Files <= 50MB are uploaded as 1 complete Telegram file. Files > 50MB are chunked into 20MB blocks.
-      final optimalChunkSize = totalSize <= 50 * 1024 * 1024
-          ? totalSize
-          : 20 * 1024 * 1024;
-      final fileChunks = FileChunker.chunkBytes(fileBytes, optimalChunkSize);
-      final rawChunks = fileChunks.map((c) => c.bytes).toList();
+      final rawChunks = FileChunker.chunkBytes(fileBytes, chunkSize).map((c) => c.bytes).toList();
+
+      final earlier = journal?.find(journalKey);
+      final pending = earlier != null
+          ? earlier.withCompleted(await _stillInTelegram(earlier, userPhone))
+          : PendingUpload(
+              fileName: fileName,
+              totalBytes: totalSize,
+              chunkSize: chunkSize,
+              sha256: sha256,
+              uploadId: DateTime.now().microsecondsSinceEpoch.toRadixString(36),
+              folderId: folderId,
+              localPath: localPath,
+              startedAt: DateTime.now(),
+            );
+      await journal?.put(pending);
 
       onProgress?.call(
         0.3,
         (totalSize * 0.3).toInt(),
         "5.1 MB/s",
-        rawChunks.length == 1
-            ? "⚡ Preparing Telegram Cloud vault upload..."
-            : "⚡ Sharding into ${rawChunks.length} Telegram block(s)...",
+        pending.completed.isNotEmpty
+            ? "⏩ Resuming: ${pending.completed.length} of ${rawChunks.length} parts are already uploaded"
+            : rawChunks.length == 1
+                ? "⚡ Preparing Telegram Cloud vault upload..."
+                : "⚡ Sharding into ${rawChunks.length} Telegram block(s)...",
       );
 
       final chunkStartStopwatch = Stopwatch()..start();
       final chunkRecords = await _resumableManager.executeResumableUpload(
-        transferId: transferId,
-        fileName: fileName,
         rawChunks: rawChunks,
         masterKey: masterKey,
+        completed: pending.completed,
+        onChunkDone: (completed) => journal?.put(pending.withCompleted(completed)),
         uploadFn: (chunkIdx, encryptedChunk, chunkHash) {
           return _backend.uploadChunk(
             encryptedBytes: encryptedChunk,
             fileName: fileName,
-            uploadId: uploadId,
+            uploadId: pending.uploadId,
             chunkIndex: chunkIdx,
             totalChunks: rawChunks.length,
             totalSize: totalSize,
@@ -143,6 +170,7 @@ class VaultStorageService {
         },
       );
 
+      await journal?.remove(journalKey);
       _transferManager?.completeTransfer(transferId);
       onProgress?.call(1.0, totalSize, "Done", "🛡️ Verified SHA-256 Checksum!");
 
@@ -168,6 +196,51 @@ class VaultStorageService {
       _transferManager?.failTransfer(transferId, e.toString());
       rethrow;
     }
+  }
+
+  /// Parts can be deleted in Telegram between two attempts. Counting on them
+  /// would produce a file that can never be opened.
+  Future<Map<int, ChunkRecord>> _stillInTelegram(PendingUpload upload, String? userPhone) async {
+    final parts = upload.completed.values.toList();
+    if (parts.isEmpty) return const {};
+    final exists = await _backend.messagesExist(messages: _refsOf(upload), userPhone: userPhone);
+    return {
+      for (int i = 0; i < parts.length; i++)
+        if (exists[i]) parts[i].index: parts[i],
+    };
+  }
+
+  List<VaultMessageRef> _refsOf(PendingUpload upload) => [
+        for (final c in upload.completed.values)
+          VaultMessageRef(messageId: c.telegramMessageId, chatId: c.chatId, fileName: upload.fileName),
+      ];
+
+  /// Lists unfinished uploads in the Transfer Center.
+  void showUnfinishedUploads(UploadJournal journal) {
+    for (final upload in journal.uploads) {
+      _transferManager?.addResumable(TransferItem(
+        id: "pending_${upload.uploadId}",
+        fileName: upload.fileName,
+        totalBytes: upload.totalBytes,
+        bytesTransferred: upload.completedBytes,
+        progress: upload.progress,
+        type: TransferType.upload,
+        status: TransferStatus.paused,
+        createdAt: upload.startedAt,
+        resumeKey: upload.key,
+      ));
+    }
+  }
+
+  /// Gives up on an unfinished upload and removes its parts from Telegram.
+  Future<void> discardUpload(UploadJournal journal, String key, {String? userPhone}) async {
+    final upload = journal.find(key);
+    if (upload != null) {
+      final deleted = await _backend.deleteMessages(messages: _refsOf(upload), userPhone: userPhone);
+      if (!deleted) throw Exception("Telegram could not be reached. Please try again.");
+      await journal.remove(key);
+    }
+    _transferManager?.removeResumable(key);
   }
 
   /// Downloads and decrypts an encrypted file from the vault with self-healing checksum verification
@@ -227,7 +300,7 @@ class VaultStorageService {
           message: VaultMessageRef(
             messageId: chunk.telegramMessageId,
             chatId: chunk.chatId,
-            fileName: item.name,
+            fileName: item.storedName,
             partCount: sortedChunks.length,
           ),
           userPhone: userPhone,

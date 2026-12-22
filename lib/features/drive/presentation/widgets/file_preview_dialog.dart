@@ -55,6 +55,7 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
       if (!mounted) return;
       pass = await VaultPassphraseDialog.prompt(
         context,
+        phone: auth.phoneNumber,
         title: "Unlock Vault to Preview",
         subtitle: "Enter your Vault Passphrase to decrypt ${widget.item.name}.",
       );
@@ -556,6 +557,7 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
         if (!context.mounted) return;
         pass = await VaultPassphraseDialog.prompt(
           context,
+          phone: auth.phoneNumber,
           title: "Unlock Vault to Download",
           subtitle: "Enter your Vault Passphrase to decrypt ${item.name}.",
         );

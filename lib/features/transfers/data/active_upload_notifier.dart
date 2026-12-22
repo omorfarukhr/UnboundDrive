@@ -49,7 +49,7 @@ class ActiveUploadNotifier extends StateNotifier<ActiveUploadState> {
 
     // Auto-dismiss success indicator after 4 seconds
     Future.delayed(const Duration(seconds: 4), () {
-      if (state.isSuccess) {
+      if (mounted && state.isSuccess) {
         state = const ActiveUploadState();
       }
     });

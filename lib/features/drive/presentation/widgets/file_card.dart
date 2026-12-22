@@ -9,6 +9,8 @@ class FileCard extends StatelessWidget {
   final VoidCallback? onTap;
   final VoidCallback? onShareDirect;
   final VoidCallback? onDownload;
+  final VoidCallback? onRename;
+  final VoidCallback? onMove;
   final VoidCallback? onDelete;
 
   const FileCard({
@@ -18,8 +20,61 @@ class FileCard extends StatelessWidget {
     this.onTap,
     this.onShareDirect,
     this.onDownload,
+    this.onRename,
+    this.onMove,
     this.onDelete,
   });
+
+  Widget _buildMenu({double? iconSize}) {
+    PopupMenuItem<VoidCallback> entry(
+      String label,
+      IconData icon,
+      VoidCallback? action, {
+      Color iconColor = AppColors.textLight,
+      Color textColor = AppColors.textLight,
+    }) =>
+        PopupMenuItem(
+          value: () => action?.call(),
+          child: Row(
+            children: [
+              Icon(icon, color: iconColor, size: 18),
+              const SizedBox(width: 8),
+              Text(label, style: TextStyle(color: textColor)),
+            ],
+          ),
+        );
+
+    return PopupMenuButton<VoidCallback>(
+      icon: Icon(Icons.more_vert_rounded, color: AppColors.textMuted, size: iconSize),
+      color: AppColors.darkCard,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: const BorderSide(color: AppColors.darkBorder),
+      ),
+      onSelected: (action) => action(),
+      itemBuilder: (context) => [
+        entry("Open & Preview", Icons.visibility_rounded, onTap, iconColor: AppColors.primaryLight),
+        if (!item.isFolder) ...[
+          entry(
+            "Share & Privacy",
+            item.isPublic ? Icons.public_rounded : Icons.lock_outline_rounded,
+            onShareDirect,
+            iconColor: item.isPublic ? AppColors.success : AppColors.accent,
+          ),
+          entry("Download", Icons.download_rounded, onDownload),
+        ],
+        entry("Rename", Icons.edit_rounded, onRename),
+        entry("Move to...", Icons.drive_file_move_rounded, onMove),
+        entry(
+          "Delete",
+          Icons.delete_outline_rounded,
+          onDelete,
+          iconColor: Colors.redAccent,
+          textColor: Colors.redAccent,
+        ),
+      ],
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -66,68 +121,7 @@ class FileCard extends StatelessWidget {
                       size: 24,
                     ),
                   ),
-                  PopupMenuButton<String>(
-                    icon: const Icon(Icons.more_vert_rounded, color: AppColors.textMuted, size: 20),
-                    color: AppColors.darkCard,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      side: const BorderSide(color: AppColors.darkBorder),
-                    ),
-                    onSelected: (value) {
-                      if (value == 'preview') onTap?.call();
-                      if (value == 'share') onShareDirect?.call();
-                      if (value == 'download') onDownload?.call();
-                      if (value == 'delete') onDelete?.call();
-                    },
-                    itemBuilder: (context) => [
-                      const PopupMenuItem(
-                        value: 'preview',
-                        child: Row(
-                          children: [
-                            Icon(Icons.visibility_rounded, color: AppColors.primaryLight, size: 18),
-                            SizedBox(width: 8),
-                            Text("Open & Preview", style: TextStyle(color: AppColors.textLight)),
-                          ],
-                        ),
-                      ),
-                      if (!item.isFolder)
-                        PopupMenuItem(
-                          value: 'share',
-                          child: Row(
-                            children: [
-                              Icon(
-                                item.isPublic ? Icons.public_rounded : Icons.lock_outline_rounded,
-                                color: item.isPublic ? AppColors.success : AppColors.accent,
-                                size: 18,
-                              ),
-                              const SizedBox(width: 8),
-                              const Text("Share & Privacy", style: TextStyle(color: AppColors.textLight)),
-                            ],
-                          ),
-                        ),
-                      if (!item.isFolder)
-                        const PopupMenuItem(
-                          value: 'download',
-                          child: Row(
-                            children: [
-                              Icon(Icons.download_rounded, color: AppColors.textLight, size: 18),
-                              SizedBox(width: 8),
-                              Text("Download", style: TextStyle(color: AppColors.textLight)),
-                            ],
-                          ),
-                        ),
-                      const PopupMenuItem(
-                        value: 'delete',
-                        child: Row(
-                          children: [
-                            Icon(Icons.delete_outline_rounded, color: Colors.redAccent, size: 18),
-                            SizedBox(width: 8),
-                            Text("Delete", style: TextStyle(color: Colors.redAccent)),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
+                  _buildMenu(iconSize: 20),
                 ],
               ),
               if (hasThumbnail || hasRealImage || isVideo) ...[
@@ -304,68 +298,7 @@ class FileCard extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 4),
-          PopupMenuButton<String>(
-            icon: const Icon(Icons.more_vert_rounded, color: AppColors.textMuted),
-            color: AppColors.darkCard,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
-              side: const BorderSide(color: AppColors.darkBorder),
-            ),
-            onSelected: (value) {
-              if (value == 'preview') onTap?.call();
-              if (value == 'share') onShareDirect?.call();
-              if (value == 'download') onDownload?.call();
-              if (value == 'delete') onDelete?.call();
-            },
-            itemBuilder: (context) => [
-              const PopupMenuItem(
-                value: 'preview',
-                child: Row(
-                  children: [
-                    Icon(Icons.visibility_rounded, color: AppColors.primaryLight, size: 18),
-                    SizedBox(width: 8),
-                    Text("Open & Preview", style: TextStyle(color: AppColors.textLight)),
-                  ],
-                ),
-              ),
-              if (!item.isFolder)
-                PopupMenuItem(
-                  value: 'share',
-                  child: Row(
-                    children: [
-                      Icon(
-                        item.isPublic ? Icons.public_rounded : Icons.lock_outline_rounded,
-                        color: item.isPublic ? AppColors.success : AppColors.accent,
-                        size: 18,
-                      ),
-                      const SizedBox(width: 8),
-                      const Text("Share & Privacy", style: TextStyle(color: AppColors.textLight)),
-                    ],
-                  ),
-                ),
-              if (!item.isFolder)
-                const PopupMenuItem(
-                  value: 'download',
-                  child: Row(
-                    children: [
-                      Icon(Icons.download_rounded, color: AppColors.textLight, size: 18),
-                      SizedBox(width: 8),
-                      Text("Download", style: TextStyle(color: AppColors.textLight)),
-                    ],
-                  ),
-                ),
-              const PopupMenuItem(
-                value: 'delete',
-                child: Row(
-                  children: [
-                    Icon(Icons.delete_outline_rounded, color: Colors.redAccent, size: 18),
-                    SizedBox(width: 8),
-                    Text("Delete", style: TextStyle(color: Colors.redAccent)),
-                  ],
-                ),
-              ),
-            ],
-          ),
+          _buildMenu(),
         ],
       ),
     );

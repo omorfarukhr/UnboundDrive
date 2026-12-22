@@ -89,3 +89,4 @@ active_hashes.json
 bridge_tokens.json*
 server/shares.json
 server/cache/
+embedded/unbound_cam/config.h

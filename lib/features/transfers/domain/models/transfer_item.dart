@@ -15,6 +15,9 @@ class TransferItem {
   final String? errorMessage;
   final DateTime createdAt;
 
+  /// Set for uploads that can continue where they stopped.
+  final String? resumeKey;
+
   const TransferItem({
     required this.id,
     required this.fileName,
@@ -27,7 +30,11 @@ class TransferItem {
     this.isEncrypted = true,
     this.errorMessage,
     required this.createdAt,
+    this.resumeKey,
   });
+
+  bool get canResume =>
+      resumeKey != null && (status == TransferStatus.failed || status == TransferStatus.paused);
 
   TransferItem copyWith({
     String? id,
@@ -54,6 +61,7 @@ class TransferItem {
       isEncrypted: isEncrypted ?? this.isEncrypted,
       errorMessage: errorMessage ?? this.errorMessage,
       createdAt: createdAt ?? this.createdAt,
+      resumeKey: resumeKey,
     );
   }
 }

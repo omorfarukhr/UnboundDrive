@@ -197,6 +197,18 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 400)
         self.assertIn(25, self.alice.channels[VAULT])
 
+    async def test_exists_reports_only_the_named_files_messages(self):
+        self.alice.add(message(VAULT, 1, "#unbound_chunk v.mp4 [part 1/3] #uid_a"))
+        self.alice.add(message(111, 2, "private note", "note.txt"))
+        refs = [
+            {"message_id": 1, "chat_id": VAULT, "file_name": "v.mp4"},
+            {"message_id": 1, "chat_id": 111, "file_name": "v.mp4"},
+            {"message_id": 2, "chat_id": None, "file_name": "v.mp4"},
+            {"message_id": 9, "chat_id": VAULT, "file_name": "v.mp4"},
+        ]
+        response = await self.http.post("/api/drive/exists", headers=self.auth(), json={"messages": refs})
+        self.assertEqual((await response.json())["exists"], [True, False, False, False])
+
     async def test_download_picks_the_right_chat(self):
         self.alice.add(message(VAULT, 25, "#unbound_vault a.pdf", data=b"A"))
         self.alice.add(message(111, 25, "#unbound_vault b.pdf", data=b"B"))

@@ -12,6 +12,17 @@ class TransferManager extends StateNotifier<List<TransferItem>> {
     state = [item, ...state];
   }
 
+  /// Adds an unfinished upload unless it is already listed.
+  void addResumable(TransferItem item) {
+    if (state.any((i) => i.resumeKey == item.resumeKey)) return;
+    state = [...state, item];
+  }
+
+  /// Removes the waiting entry of an upload, because it continues or was given up.
+  void removeResumable(String key) {
+    state = state.where((i) => !(i.canResume && i.resumeKey == key)).toList();
+  }
+
   void updateProgress({
     required String id,
     required int bytesTransferred,

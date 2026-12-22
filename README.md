@@ -23,7 +23,7 @@ Traditional cloud storage providers trap you in recurring monthly fees while loc
 
 - ☁️ **Infinite Cloud Storage:** No 15GB limits. No monthly subscriptions. Store photos, 4K videos, documents, and backups forever.
 - 📸 **Smart Auto-Backup:** Runs quietly in the background like Google Photos. Automatically backs up new camera shots and videos when connected to Wi-Fi.
-- ⚡ **Turbo Multi-Stream Transfers:** Maximum bandwidth utilization with multi-part parallel uploads and resumable downloads.
+- ⚡ **Parallel, Resumable Uploads:** Files over 50 MB are sent in parallel 20 MB parts. An interrupted upload continues with the missing parts, even after restarting the app.
 - 🔗 **Direct Browser & IDM Sharing:** Generate direct streaming links so anyone can view or download your files with 1 click without needing Telegram or logging in.
 - 🔒 **Zero-Knowledge Security (AES-256):** Optional client-side military-grade encryption. Your files are encrypted on your device *before* reaching the cloud—even Telegram cannot read them.
 - 🗂️ **Google Drive-Class Organization:** Clean folder trees, instant search, grid/list toggle, and in-app media preview (Photos, Videos, PDFs).
@@ -79,11 +79,9 @@ Security in UnboundDrive is **mathematically unbreakable** by design. Your maste
 
 ## 🔌 Embedded Systems & Hardware Integration
 
-UnboundDrive isn't just a mobile app—it is an ecosystem that bridges **low-cost embedded hardware with infinite cloud storage**.
-
-* 📦 **UnboundBox (Home NAS Gateway):** Run our lightweight embedded daemon on a **Raspberry Pi** (Zero/3/4/5) or Orange Pi to expose an encrypted local network drive (Samba/WebDAV) that streams files directly into your Telegram vault.
-* 📹 **UnboundCam (IoT Surveillance Hub):** Stream motion-triggered video from **ESP32-CAM** microcontrollers directly to the cloud for free infinite security archives.
-* 🔑 **Hardware Token Security:** Support for physical USB/NFC hardware keys (YubiKey / ESP32 hardware dongles) to store your master decryption key offline.
+* 📦 **UnboundBox:** A Raspberry Pi folder, also usable as a Samba share, whose files are encrypted and uploaded to your vault.
+* 📹 **UnboundCam:** An **ESP32-CAM** that sends motion clips to the UnboundBox, which stores them in your vault as videos.
+* 🔑 **YubiKey:** In the Android app, a YubiKey (NFC or USB) can protect the vault passphrase saved on the phone.
 
 👉 *See the full [Embedded Documentation & Gateway Guide](embedded/README.md).*
 
@@ -95,7 +93,8 @@ UnboundDrive isn't just a mobile app—it is an ecosystem that bridges **low-cos
 unbounddrive/
 ├── embedded/              # Raspberry Pi / Embedded Linux & IoT gateway
 │   ├── README.md          # Hardware guide
-│   └── unbound_box_gateway.py
+│   ├── unbound_box_gateway.py
+│   └── unbound_cam/       # ESP32-CAM firmware
 ├── android/               # Native Android configuration
 ├── ios/                   # Native iOS configuration
 ├── lib/

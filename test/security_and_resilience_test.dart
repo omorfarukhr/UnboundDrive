@@ -9,6 +9,7 @@ import 'package:unbounddrive/core/security/isolate_crypto_worker.dart';
 import 'package:unbounddrive/core/security/secure_vault_manifest.dart';
 import 'package:unbounddrive/core/security/zero_knowledge_crypto.dart';
 import 'package:unbounddrive/core/transfers/resumable_transfer_manager.dart';
+import 'package:unbounddrive/core/transfers/upload_journal.dart';
 import 'package:unbounddrive/features/drive/domain/models/drive_item.dart';
 
 void main() {
@@ -171,36 +172,27 @@ void main() {
       expect(activeAtPeak, lessThanOrEqualTo(2));
     });
 
-    test('TransferSessionJournal tracks progress accurately', () {
-      final journal = TransferSessionJournal(
-        transferId: "tx_1",
+    test('PendingUpload tracks progress and survives saving', () {
+      final upload = PendingUpload(
         fileName: "archive.zip",
         totalBytes: 1000,
-        totalChunks: 2,
+        chunkSize: 500,
+        sha256: "abc",
+        uploadId: "u1",
+        startedAt: DateTime(2026),
       );
+      expect(upload.progress, equals(0.0));
 
-      expect(journal.isComplete, isFalse);
-      expect(journal.progress, equals(0.0));
+      final half = upload.withCompleted(const {
+        1: ChunkRecord(index: 1, telegramMessageId: 50, chatId: -1, sha256Hash: "hash1", byteLength: 500),
+      });
+      expect(half.progress, equals(0.5));
 
-      journal.completedChunks[0] = const ChunkRecord(
-        index: 0,
-        telegramMessageId: 50,
-        sha256Hash: "hash0",
-        byteLength: 500,
-      );
-
-      expect(journal.progress, equals(0.5));
-      expect(journal.isComplete, isFalse);
-
-      journal.completedChunks[1] = const ChunkRecord(
-        index: 1,
-        telegramMessageId: 51,
-        sha256Hash: "hash1",
-        byteLength: 500,
-      );
-
-      expect(journal.progress, equals(1.0));
-      expect(journal.isComplete, isTrue);
+      final restored = PendingUpload.fromJson(jsonDecode(jsonEncode(half.toJson())) as Map<String, dynamic>);
+      expect(restored.key, equals(upload.key));
+      expect(restored.uploadId, equals("u1"));
+      expect(restored.completed[1]?.telegramMessageId, equals(50));
+      expect(restored.completed[1]?.chatId, equals(-1));
     });
 
     test('SecureVaultManifest serializes all rich metadata (thumbnail, sha256, folder, preview)', () {
@@ -233,6 +225,27 @@ void main() {
       expect(rItem.sha256Checksum, equals("abcd1234efgh"));
       expect(rItem.previewText, equals("Sample preview content"));
       expect(rItem.thumbnailBytes, equals(sampleThumb));
+    });
+
+    test('Files encrypted by the Raspberry Pi gateway open in the app', () async {
+      // The same key is checked in embedded/test_gateway.py. Changing the derivation
+      // on one side only would make uploaded files unreadable.
+      final key = await IsolateCryptoWorker.deriveKeyArgon2id(
+        passphrase: 'গোপন passphrase',
+        salt: HardwareSecurityManager.getAccountSalt('+1 (555) 0100'),
+      );
+      String hex(List<int> bytes) => bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+      expect(hex(key), '09e1110f0a4c2f7598bd135f7dcaf4bb539304d5bb43a5dd3f545717203b3590');
+
+      const envelope = '5542443150b27b8d12e3ec7a130488f8cd72a5fb9fd69c90c38734ceb83043f33b4ef6ef397b7db10a6f1066c2'
+          '972fe886e4250d105b458588e29e9823d35680ce7445f3ef7c7b32588238c1dcb7c217552f6f1f';
+      final plaintext = ZeroKnowledgeCrypto.openEnvelope(
+        envelopeBytes: Uint8List.fromList([
+          for (int i = 0; i < envelope.length; i += 2) int.parse(envelope.substring(i, i + 2), radix: 16),
+        ]),
+        key: enc.Key(key),
+      );
+      expect(utf8.decode(plaintext), 'পাই থেকে');
     });
 
     test('Deterministic account salt matches regardless of + prefix', () {

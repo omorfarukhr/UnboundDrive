@@ -52,6 +52,7 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
       if (!mounted) return;
       pass = await VaultPassphraseDialog.prompt(
         context,
+        phone: auth.phoneNumber,
         isSetup: ref.read(driveControllerProvider).isEmpty,
         subtitle: "Enter your Vault Passphrase to encrypt & back up selected photos or videos.",
       );

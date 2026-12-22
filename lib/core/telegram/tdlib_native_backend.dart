@@ -828,6 +828,15 @@ class TdlibNativeBackend implements TelegramVaultBackend {
   }
 
   @override
+  Future<List<bool>> messagesExist({
+    required List<VaultMessageRef> messages,
+    String? userPhone,
+  }) async {
+    final client = await _getReadyClient(userPhone);
+    return [for (final ref in messages) await _findVaultMessage(client, ref) != null];
+  }
+
+  @override
   Future<bool> deleteMessages({required List<VaultMessageRef> messages, String? userPhone}) async {
     if (messages.isEmpty) return true;
     try {

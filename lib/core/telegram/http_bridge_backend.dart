@@ -335,6 +335,39 @@ class HttpBridgeBackend implements TelegramVaultBackend {
     return groupVaultMessages(messages);
   }
 
+  static String _encodeRefs(List<VaultMessageRef> messages) => jsonEncode({
+        "messages": [
+          for (final m in messages)
+            {
+              "message_id": toServerMessageId(m.messageId),
+              "chat_id": m.chatId,
+              "file_name": m.fileName,
+            },
+        ],
+      });
+
+  @override
+  Future<List<bool>> messagesExist({
+    required List<VaultMessageRef> messages,
+    String? userPhone,
+  }) async {
+    if (messages.isEmpty) return const [];
+    final response = await _send(
+      userPhone,
+      (auth) => http
+          .post(
+            Uri.parse("${NetworkConfig.driveUrl}/exists"),
+            headers: {"Content-Type": "application/json", ...auth},
+            body: _encodeRefs(messages),
+          )
+          .timeout(const Duration(seconds: 60)),
+    );
+    if (response.statusCode != 200) {
+      throw Exception("Could not check the uploaded parts: HTTP ${response.statusCode}");
+    }
+    return (jsonDecode(response.body)["exists"] as List<dynamic>).cast<bool>();
+  }
+
   @override
   Future<bool> deleteMessages({required List<VaultMessageRef> messages, String? userPhone}) async {
     if (messages.isEmpty) return true;
@@ -346,16 +379,7 @@ class HttpBridgeBackend implements TelegramVaultBackend {
             .post(
               uri,
               headers: {"Content-Type": "application/json", ...auth},
-              body: jsonEncode({
-                "messages": [
-                  for (final m in messages)
-                    {
-                      "message_id": toServerMessageId(m.messageId),
-                      "chat_id": m.chatId,
-                      "file_name": m.fileName,
-                    },
-                ],
-              }),
+              body: _encodeRefs(messages),
             )
             .timeout(const Duration(seconds: 30)),
       );

@@ -245,7 +245,7 @@ List<DriveItem> mergeSyncedItems(List<DriveItem> current, List<DriveItem> synced
     for (final c in _locationsOf(item)) {
       for (final i in byMessageId[toServerMessageId(c.telegramMessageId)] ?? const <int>{}) {
         if (claimed.contains(i)) continue;
-        if (_locationsOf(result[i]).any((e) => _sameMessage(e, result[i].name, c, item.name))) {
+        if (_locationsOf(result[i]).any((e) => _sameMessage(e, result[i].storedName, c, item.storedName))) {
           overlap[i] = (overlap[i] ?? 0) + 1;
         }
       }
@@ -285,7 +285,7 @@ bool _sameMessages(DriveItem a, DriveItem b) {
   final bLoc = _locationsOf(b);
   return aLoc.isNotEmpty &&
       aLoc.length == bLoc.length &&
-      aLoc.every((x) => bLoc.any((y) => _sameMessage(x, a.name, y, b.name)));
+      aLoc.every((x) => bLoc.any((y) => _sameMessage(x, a.storedName, y, b.storedName)));
 }
 
 DriveItem _updateFromSync(DriveItem existing, DriveItem synced) {
@@ -308,15 +308,16 @@ DriveItem _updateFromSync(DriveItem existing, DriveItem synced) {
 
   // An older sync recorded wrong or missing parts. Take the corrected parts and
   // drop bytes cached from the bad ones, but keep where the user filed it.
-  return synced.copyWith(
-    id: existing.id,
-    parentFolderId: existing.parentFolderId,
-    privacy: existing.privacy,
-    isLinkActive: existing.isLinkActive,
-    directShareUrl: existing.directShareUrl,
-    thumbnailBytes: existing.thumbnailBytes,
-    previewText: existing.previewText,
-  );
+  return synced
+      .copyWith(
+        id: existing.id,
+        privacy: existing.privacy,
+        isLinkActive: existing.isLinkActive,
+        directShareUrl: existing.directShareUrl,
+        thumbnailBytes: existing.thumbnailBytes,
+        previewText: existing.previewText,
+      )
+      .withPlaceOf(existing);
 }
 
 /// The same upload can be listed twice: once from a sync, once from the
@@ -344,8 +345,7 @@ List<DriveItem> _withoutDuplicateEntries(List<DriveItem> items) {
     final keepNew = other.id.startsWith("tg_file_") && !item.id.startsWith("tg_file_");
     final keep = keepNew ? item : other;
     final drop = keepNew ? other : item;
-    result[i] = keep.copyWith(
-      parentFolderId: keep.parentFolderId ?? drop.parentFolderId,
+    result[i] = (drop.isNewerThan(keep) ? keep.withPlaceOf(drop) : keep).copyWith(
       rawBytes: keep.rawBytes ?? drop.rawBytes,
       thumbnailBytes: keep.thumbnailBytes ?? drop.thumbnailBytes,
       previewText: keep.previewText ?? drop.previewText,

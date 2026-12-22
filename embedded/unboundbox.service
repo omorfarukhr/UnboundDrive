@@ -1,0 +1,19 @@
+# Starts the gateway with the Raspberry Pi. See README.md for the setup.
+[Unit]
+Description=UnboundBox gateway
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi/unbounddrive/embedded
+EnvironmentFile=/home/pi/.unboundbox/env
+ExecStart=/home/pi/.unboundbox/venv/bin/python unbound_box_gateway.py run --watch-dir /home/pi/UnboundShared
+Restart=on-failure
+RestartSec=30
+# 2 means that you have to fix something first, for example log in again
+RestartPreventExitStatus=2
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

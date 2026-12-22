@@ -1,16 +1,23 @@
 import 'package:flutter/material.dart';
 import '../../../../app/theme/app_colors.dart';
+import '../../../../core/security/hardware_security_manager.dart';
+import '../../../../core/security/security_key.dart';
+import 'security_key_prompt.dart';
 
 class VaultPassphraseDialog extends StatefulWidget {
   final String title;
   final String subtitle;
   final bool isSetup;
 
+  /// Account whose saved passphrase is locked with a security key, if any.
+  final String? lockedPhone;
+
   const VaultPassphraseDialog({
     super.key,
     this.title = "Unlock Your Vault",
     this.subtitle = "Enter your personal Vault Passphrase to encrypt & decrypt files locally on this device.",
     this.isSetup = false,
+    this.lockedPhone,
   });
 
   static Future<String?> prompt(
@@ -18,7 +25,11 @@ class VaultPassphraseDialog extends StatefulWidget {
     String? title,
     String? subtitle,
     bool isSetup = false,
-  }) {
+    String? phone,
+  }) async {
+    final canUseKey =
+        !isSetup && SecurityKey.isSupported && await HardwareSecurityManager.isLockedWithSecurityKey(phone);
+    if (!context.mounted) return null;
     return showDialog<String>(
       context: context,
       barrierDismissible: false,
@@ -29,6 +40,7 @@ class VaultPassphraseDialog extends StatefulWidget {
                 ? "Because UnboundDrive is open-source & Zero-Knowledge, only this passphrase can decrypt your files across devices. Never share it."
                 : "Enter your Vault Passphrase to decrypt your files."),
         isSetup: isSetup,
+        lockedPhone: canUseKey ? phone : null,
       ),
     );
   }
@@ -48,6 +60,18 @@ class _VaultPassphraseDialogState extends State<VaultPassphraseDialog> {
     _passController.dispose();
     _confirmController.dispose();
     super.dispose();
+  }
+
+  Future<void> _useSecurityKey() async {
+    try {
+      final passphrase = await SecurityKeyPrompt.run(
+        context,
+        () => HardwareSecurityManager.unlockWithSecurityKey(widget.lockedPhone),
+      );
+      if (passphrase != null && mounted) Navigator.of(context).pop(passphrase);
+    } catch (e) {
+      if (mounted) setState(() => _error = "$e");
+    }
   }
 
   void _submit() {
@@ -130,6 +154,14 @@ class _VaultPassphraseDialogState extends State<VaultPassphraseDialog> {
                 fillColor: AppColors.darkSurface,
                 border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
               ),
+            ),
+          ],
+          if (widget.lockedPhone != null) ...[
+            const SizedBox(height: 12),
+            OutlinedButton.icon(
+              onPressed: _useSecurityKey,
+              icon: const Icon(Icons.nfc_rounded, size: 18),
+              label: const Text("Use security key"),
             ),
           ],
           if (_error != null) ...[

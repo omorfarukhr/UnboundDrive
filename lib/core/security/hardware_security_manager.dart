@@ -1,7 +1,10 @@
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
+import 'package:encrypt/encrypt.dart' as enc;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'security_key.dart';
+import 'zero_knowledge_crypto.dart';
 
 /// HardwareSecurityManager
 /// ----------------------------------------------------
@@ -28,6 +31,7 @@ class HardwareSecurityManager {
   static const String _keyMasterSalt = "ubd_hw_master_salt";
   static const String _keyMasterKeyCheck = "ubd_hw_key_verification";
   static const String _keyVaultPassPrefix = "ubd_hw_vault_pass_";
+  static const String _keyLockedPassPrefix = "ubd_hw_locked_pass_";
 
   static String _normalizePhone(String? phone) {
     if (phone == null || phone.isEmpty) return "guest";
@@ -46,7 +50,9 @@ class HardwareSecurityManager {
 
   /// Stores the user's chosen Vault Passphrase in hardware-backed secure storage
   /// for this specific account so they don't have to re-enter it on every file open.
+  /// Does nothing while a security key protects it, or the key would be pointless.
   static Future<void> storeVaultPassphrase(String? phone, String passphrase) async {
+    if (await isLockedWithSecurityKey(phone)) return;
     final key = "$_keyVaultPassPrefix${_normalizePhone(phone)}";
     await _storage.write(key: key, value: passphrase);
   }
@@ -55,6 +61,58 @@ class HardwareSecurityManager {
   static Future<String?> getVaultPassphrase(String? phone) async {
     final key = "$_keyVaultPassPrefix${_normalizePhone(phone)}";
     return await _storage.read(key: key);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Security key: the saved passphrase is encrypted with an answer only the
+  // YubiKey can give. The passphrase itself still opens the vault, so a lost key
+  // never means lost files.
+  // ---------------------------------------------------------------------------
+
+  static Future<bool> isLockedWithSecurityKey(String? phone) async =>
+      await _storage.read(key: "$_keyLockedPassPrefix${_normalizePhone(phone)}") != null;
+
+  static enc.Key _keyFromAnswer(Uint8List answer) => enc.Key(
+      Uint8List.fromList(sha256.convert([...utf8.encode("unbounddrive_security_key:"), ...answer]).bytes));
+
+  /// Returns false if the user cancelled.
+  static Future<bool> lockWithSecurityKey(String? phone, String passphrase) async {
+    final challenge = ZeroKnowledgeCrypto.generateSecureSalt(32);
+    final answer = await SecurityKey.respond(challenge);
+    if (answer == null) return false;
+    final envelope = ZeroKnowledgeCrypto.sealEnvelope(
+      payload: Uint8List.fromList(utf8.encode(passphrase)),
+      key: _keyFromAnswer(answer),
+    );
+    await _storage.write(
+      key: "$_keyLockedPassPrefix${_normalizePhone(phone)}",
+      value: jsonEncode({"challenge": base64Encode(challenge), "passphrase": base64Encode(envelope)}),
+    );
+    await clearVaultPassphrase(phone);
+    return true;
+  }
+
+  /// Returns null if the user cancelled.
+  static Future<String?> unlockWithSecurityKey(String? phone) async {
+    final stored = await _storage.read(key: "$_keyLockedPassPrefix${_normalizePhone(phone)}");
+    if (stored == null) return null;
+    final data = jsonDecode(stored) as Map<String, dynamic>;
+    final answer = await SecurityKey.respond(base64Decode(data["challenge"] as String));
+    if (answer == null) return null;
+    try {
+      return utf8.decode(ZeroKnowledgeCrypto.openEnvelope(
+        envelopeBytes: base64Decode(data["passphrase"] as String),
+        key: _keyFromAnswer(answer),
+      ));
+    } on SecurityException {
+      throw const SecurityKeyException("This is a different security key than the one used for locking.");
+    }
+  }
+
+  /// Goes back to keeping the passphrase in the phone's secure storage.
+  static Future<void> removeSecurityKeyLock(String? phone, String passphrase) async {
+    await _storage.delete(key: "$_keyLockedPassPrefix${_normalizePhone(phone)}");
+    await storeVaultPassphrase(phone, passphrase);
   }
 
   /// Clears cached Vault Passphrase for an account (e.g., on explicit security lock).

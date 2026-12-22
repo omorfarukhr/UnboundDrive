@@ -738,6 +738,31 @@ async def handle_vault_sync(request):
         print(f"[Telegram Bridge sync error] {e}", flush=True)
         return web.json_response({"status": "error", "message": str(e)}, status=500, headers=get_cors_headers())
 
+def parse_message_refs(data):
+    """[(message_id, chat_id or None, file_name)], or None if the request is malformed."""
+    try:
+        return [
+            (int(m["message_id"]), int(m["chat_id"]) if m.get("chat_id") is not None else None, m["file_name"])
+            for m in data["messages"]
+        ]
+    except (KeyError, TypeError, ValueError):
+        return None
+
+async def handle_exists(request):
+    """Tells which messages are still there, so a resumed upload does not rely on deleted parts."""
+    phone, client = get_client_for_request(request)
+    try:
+        refs = parse_message_refs(await request.json())
+        if refs is None:
+            return error_response("messages with message_id and file_name are required.", 400)
+        await ensure_connected(client)
+        if not await client.is_user_authorized():
+            return error_response("Unauthorized.", 401)
+        exists = [(await find_vault_message(phone, client, *ref))[1] is not None for ref in refs]
+        return web.json_response({"status": "ok", "exists": exists}, headers=get_cors_headers())
+    except Exception as e:
+        return error_response(str(e), 500)
+
 async def handle_delete(request):
     phone, client = get_client_for_request(request)
 
@@ -745,17 +770,13 @@ async def handle_delete(request):
         data = await request.json()
         # Telegram deletes by bare ID outside channels, so deleting an unverified ID
         # from Saved Messages would remove that message from any private chat.
-        try:
-            refs = [
-                (int(m["message_id"]), int(m["chat_id"]) if m.get("chat_id") is not None else None, m["file_name"])
-                for m in data["messages"]
-            ]
-        except (KeyError, TypeError, ValueError):
-            return web.json_response({"status": "error", "message": "messages with message_id and file_name are required."}, status=400, headers=get_cors_headers())
+        refs = parse_message_refs(data)
+        if refs is None:
+            return error_response("messages with message_id and file_name are required.", 400)
 
         await ensure_connected(client)
         if not await client.is_user_authorized():
-            return web.json_response({"status": "error", "message": "Unauthorized."}, status=401, headers=get_cors_headers())
+            return error_response("Unauthorized.", 401)
 
         ids_by_chat = {}
         for message_id, chat_id, file_name in refs:
@@ -1069,6 +1090,7 @@ def create_app() -> web.Application:
     app.router.add_get("/api/drive/sync", handle_vault_sync)
     app.router.add_get("/api/vault/sync", handle_vault_sync)
     app.router.add_post("/api/drive/delete", handle_delete)
+    app.router.add_post("/api/drive/exists", handle_exists)
     app.router.add_post("/api/drive/sync_manifest", handle_sync_manifest)
     app.router.add_get("/api/drive/get_manifest", handle_get_manifest)
     app.router.add_post("/api/drive/create_share_chunk", handle_create_share_chunk)

@@ -1,70 +1,139 @@
-# 🔌 UnboundDrive Embedded Systems & IoT Integration
+# UnboundDrive hardware
 
-Turn low-cost microcomputers and microcontrollers into **Infinite-Capacity Encrypted Hardware Nodes**.
-
----
-
-## 🌟 The Vision: Hardware Meets Infinite Cloud
-
-Why pay $500 for a Synology NAS hard drive array or $10/month for cloud security cameras when you can combine a $15-$35 embedded board with UnboundDrive's zero-knowledge cloud engine?
+| Part | What it does |
+| --- | --- |
+| **UnboundBox** | A Raspberry Pi folder whose files are encrypted and uploaded to your vault |
+| **UnboundCam** | An ESP32-CAM that sends motion clips to the UnboundBox |
+| **YubiKey** | Unlocks the vault passphrase saved in the Android app |
 
 ```mermaid
 flowchart LR
-    subgraph LocalHardware ["🏠 Local Embedded Hardware"]
-        RPi["Raspberry Pi / Orange Pi (UnboundBox)"]
-        ESP32["ESP32-CAM (Smart Security Camera)"]
-        LocalDevices["PC / Smart TV / Mobile on LAN"]
-        LocalDevices -->|Local SMB / WebDAV| RPi
-    end
-
-    subgraph CryptoEngine ["🔒 On-Device Crypto"]
-        AES["Local AES-256-EtM Hardware Encryption"]
-    end
-
-    subgraph CloudVault ["☁️ Telegram Infinite Cloud"]
-        Vault["Encrypted UnboundDrive Private Vault"]
-    end
-
-    RPi --> AES
-    ESP32 --> AES
-    AES -->|Encrypted MTProto Stream| Vault
+    PC["PC, TV, phone"] -->|Samba| Box["UnboundBox (Raspberry Pi)"]
+    Cam["UnboundCam (ESP32-CAM)"] -->|"signed JPEG frames, home Wi-Fi"| Box
+    Box -->|"encrypted (AES-256 + HMAC)"| Vault["Private Telegram channel"]
+    Vault --> App["UnboundDrive app"]
 ```
 
----
+## UnboundBox
 
-## 🚀 Supported Embedded Architectures
+Works on any Linux board with Python 3.9 or newer. Files show up in the app at the top level after the next sync.
 
-### 1. 📦 `UnboundBox` (Home NAS & Local Cloud Hub)
-* **Target Hardware:** Raspberry Pi (Zero 2 W, 3, 4, 5), Orange Pi, Libre Computer, or any mini Linux SBC.
-* **How it works:**
-  1. The embedded device runs `unbound_box_gateway.py`.
-  2. It broadcasts a local network storage drive (WebDAV / Samba) across your home Wi-Fi.
-  3. You drag-and-drop 4K movies, photos, or system backups directly into your network folder.
-  4. The board automatically encrypts each file using **AES-256-EtM** and uploads it to your Telegram vault in the background.
-  5. Local storage is freed automatically while keeping an indexed cache.
+### 1. Install
 
-### 2. 📹 `UnboundCam` (IoT Security Camera & 24/7 NVR)
-* **Target Hardware:** ESP32-CAM ($5 board) or Raspberry Pi Camera Module.
-* **How it works:**
-  1. The camera captures motion-triggered video clips or 24/7 surveillance feeds.
-  2. Clips are encrypted on-the-fly inside the camera microcontroller.
-  3. Video chunks are uploaded to your Telegram vault immediately.
-  4. Free infinite NVR (Network Video Recorder) archive without any Ring, Nest, or Arlo monthly fees!
-
-### 3. 🔑 Hardware Security Key Integration (YubiKey / ESP32 Hardware Dongle)
-* The 256-bit AES master decryption key is stored inside a physical hardware USB/NFC security key.
-* Even if someone gains physical access to your mobile phone or laptop, your files cannot be decrypted without plugging in or tapping the physical hardware key.
-
----
-
-## 🛠️ Getting Started with UnboundBox Gateway
-
-### Requirements on Raspberry Pi / Linux SBC:
-* Python 3.9+
-* `pip install cryptography telethon watchdog`
-
-### Running the Gateway:
 ```bash
-cd embedded
-python unbound_box_gateway.py --watch-dir /home/pi/UnboundShared
+sudo apt install python3-venv ffmpeg
+git clone <your fork> ~/unbounddrive
+mkdir -p ~/.unboundbox && chmod 700 ~/.unboundbox
+python3 -m venv ~/.unboundbox/venv
+~/.unboundbox/venv/bin/pip install -r ~/unbounddrive/embedded/requirements.txt
+```
+
+### 2. Settings
+
+Create `~/.unboundbox/env`. The API values come from <https://my.telegram.org>.
+
+```ini
+TELEGRAM_API_ID=12345
+TELEGRAM_API_HASH=0123456789abcdef
+UNBOUND_PASSPHRASE=the vault passphrase from the app
+```
+
+```bash
+chmod 600 ~/.unboundbox/env
+```
+
+This file can open your vault, and the folder next to it holds your Telegram login. Keep the Pi itself safe.
+
+### 3. Log in and start
+
+```bash
+cd ~/unbounddrive/embedded
+set -a; . ~/.unboundbox/env; set +a
+~/.unboundbox/venv/bin/python unbound_box_gateway.py login
+~/.unboundbox/venv/bin/python unbound_box_gateway.py run --watch-dir ~/UnboundShared
+```
+
+At the start the gateway checks the passphrase against your vault and stops if it does not fit.
+Otherwise you would get files that the app cannot open.
+
+Options of `run`:
+
+| Option | Meaning |
+| --- | --- |
+| `--after delete` | Delete a file once Telegram confirmed all of its parts. Default is `keep` |
+| `--settle 30` | Seconds a file must stay unchanged before it is uploaded. Default is 10 |
+| `--phone +880...` | Your number as typed in the app, if the passphrase check fails although it is right |
+
+Good to know:
+
+- An interrupted upload continues after a restart. Files over 50 MB are sent in 20 MB parts, and only missing parts are sent again.
+- A file that changes is uploaded as a new version. The old one stays in the vault.
+- Deleting a file from the folder does not delete it from the vault.
+- Subfolders are uploaded too, but their structure is not carried over to the app.
+- Hidden, temporary and empty files are skipped.
+
+### 4. Start with the Pi
+
+Adjust the user and paths in [unboundbox.service](unboundbox.service) if you are not `pi`.
+
+```bash
+sudo cp unboundbox.service /etc/systemd/system/
+sudo systemctl enable --now unboundbox
+journalctl -u unboundbox -f
+```
+
+### 5. Network folder
+
+```bash
+sudo apt install samba
+sudo smbpasswd -a pi
+```
+
+Add this to `/etc/samba/smb.conf` and run `sudo systemctl restart smbd`:
+
+```ini
+[UnboundShared]
+path = /home/pi/UnboundShared
+valid users = pi
+read only = no
+```
+
+## UnboundCam
+
+Hardware: an AI-Thinker ESP32-CAM with PSRAM and a USB programmer.
+
+1. Make a secret on the Pi, add it to `~/.unboundbox/env` as `UNBOUND_CAM_SECRET=...` and restart the gateway:
+
+   ```bash
+   openssl rand -hex 32
+   ```
+
+2. Copy `unbound_cam/config.example.h` to `unbound_cam/config.h` and fill in the Wi-Fi, the address of the Pi and the same secret.
+3. Open `unbound_cam/unbound_cam.ino` in the Arduino IDE with the ESP32 boards installed, choose **AI Thinker ESP32-CAM** and upload.
+
+When something moves, the camera sends about 6 pictures per second until 5 seconds after the last motion. The
+gateway turns them into an MP4 in `UnboundShared/UnboundCam`, from where it is encrypted and uploaded. Without
+`ffmpeg` it keeps up to 10 pictures per clip.
+
+The camera signs every picture, so nobody can send fake ones without the secret. The pictures are **not encrypted
+between the camera and the Pi**. Use this only on a Wi-Fi network you trust.
+
+## YubiKey
+
+In the Android app, **Settings > Unlock with YubiKey** encrypts the saved vault passphrase with your key. After every
+app start the app then asks for the key, over NFC or USB. Whoever has your unlocked phone cannot open the vault
+without it.
+
+The passphrase still opens the vault without the key. That is on purpose: if the key gets lost, your files do not.
+
+The key needs an HMAC-SHA1 secret in slot 2. This replaces whatever is in that slot:
+
+```bash
+ykman otp chalresp --generate 2
+```
+
+## Tests
+
+```bash
+python -m unittest embedded/test_gateway.py
 ```

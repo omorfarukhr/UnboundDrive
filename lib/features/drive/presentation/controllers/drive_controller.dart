@@ -13,6 +13,7 @@ import '../../../../core/security/isolate_crypto_worker.dart';
 import '../../../../core/security/secure_vault_manifest.dart';
 import '../../../../core/telegram/vault_messages.dart';
 import '../../../../core/transfers/resumable_transfer_manager.dart';
+import '../../../../core/transfers/upload_journal.dart';
 import '../../../../core/utils/thumbnail/thumbnail_helper.dart';
 import '../../../transfers/data/active_upload_notifier.dart';
 import '../../../transfers/data/transfer_manager.dart';
@@ -81,6 +82,9 @@ class DriveController extends StateNotifier<List<DriveItem>> {
 
     // 2. If passphrase is available, restore folders & encrypted metadata from Telegram manifest
     if (_sessionPassphrase != null && _sessionPassphrase!.isNotEmpty) {
+      final masterKey = await _deriveMasterKey(_sessionPassphrase!, phone);
+      final journal = await _openJournal(masterKey, phone);
+      if (journal != null) _storageService.showUnfinishedUploads(journal);
       await restoreCloudManifest(_sessionPassphrase!, phone);
     }
 
@@ -100,9 +104,12 @@ class DriveController extends StateNotifier<List<DriveItem>> {
       );
       if (remoteManifest != null && remoteManifest.items.isNotEmpty) {
         final mergedMap = {for (final item in state) item.id: item};
+        bool cloudIsBehind = false;
         for (final remoteItem in remoteManifest.items) {
           final existing = mergedMap[remoteItem.id];
-          if (existing != null) {
+          if (existing != null && existing.isNewerThan(remoteItem)) {
+            cloudIsBehind = true; // changed here while the cloud copy could not be updated
+          } else if (existing != null) {
             mergedMap[remoteItem.id] = remoteItem.copyWith(
               rawBytes: existing.rawBytes,
               thumbnailBytes: existing.thumbnailBytes ?? remoteItem.thumbnailBytes,
@@ -113,7 +120,11 @@ class DriveController extends StateNotifier<List<DriveItem>> {
           }
         }
         state = mergedMap.values.toList();
-        await _persistLedgerCache(effectivePhone);
+        if (cloudIsBehind) {
+          await _persistCurrentState(masterKey, effectivePhone);
+        } else {
+          await _persistLedgerCache(effectivePhone);
+        }
       }
     } catch (_) {}
   }
@@ -134,6 +145,7 @@ class DriveController extends StateNotifier<List<DriveItem>> {
   Future<void> clearCache() async {
     _currentPhone = null;
     _sessionPassphrase = null;
+    _journal = null;
     state = const [];
   }
 
@@ -282,90 +294,16 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     final masterKey = await _deriveMasterKey(masterPassword, userPhone);
 
     for (final file in result.files) {
-      Uint8List bytes = file.bytes ?? Uint8List(0);
-
-      // On web/streaming or desktop if bytes were not directly attached:
-      if (bytes.isEmpty && file.readStream != null) {
-        try {
-          final builder = BytesBuilder();
-          await for (final chunk in file.readStream!) {
-            builder.add(chunk);
-          }
-          bytes = builder.toBytes();
-        } catch (_) {}
-      }
-
-      if (!kIsWeb && bytes.isEmpty && file.path != null) {
-        try {
-          bytes = io.File(file.path!).readAsBytesSync();
-        } catch (_) {}
-      }
-
-      if (bytes.isEmpty) continue;
-
-      final fileName = file.name;
-      final ext = fileName.contains('.') ? fileName.split('.').last.toLowerCase() : '';
-
-      _uploadNotifier.startUpload(fileName: fileName, totalBytes: bytes.length);
-
-      // Extract real video thumbnail if it's a video file
-      Uint8List? thumbnailBytes;
-      final isVideo = ['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v'].contains(ext);
-      final isImage = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic'].contains(ext);
-
-      if (isVideo) {
-        _uploadNotifier.updateProgress(
-          progress: 0.15,
-          bytesTransferred: 0,
-          speed: "Generating...",
-          stage: "🎬 Extracting Real Video Thumbnail...",
-        );
-        try {
-          thumbnailBytes = await ThumbnailHelper.generateVideoThumbnail(bytes, ext, filePath: file.path);
-        } catch (_) {}
-      } else if (isImage) {
-        thumbnailBytes = bytes;
-      }
-
-      final fileHash = await IsolateCryptoWorker.computeSha256Checksum(bytes);
-
-      String? previewText;
-      if (['txt', 'md', 'json', 'csv', 'dart', 'py', 'html', 'js', 'xml', 'log'].contains(ext) && bytes.isNotEmpty) {
-        try {
-          previewText = utf8.decode(bytes);
-        } catch (_) {}
-      }
-
-      final uploadedItem = await _storageService.uploadFile(
-        fileName: fileName,
-        fileBytes: bytes,
+      final bytes = await _readPickedFile(file);
+      if (bytes == null) continue;
+      await _uploadBytes(
+        fileName: file.name,
+        bytes: bytes,
+        localPath: _pathOf(file),
+        folderId: targetFolderId,
         masterKey: masterKey,
-        channelId: -100982736412,
         userPhone: userPhone,
-        enableEncryption: true,
-        onProgress: (progress, bytesUploaded, speed, stage) {
-          _uploadNotifier.updateProgress(
-            progress: progress,
-            bytesTransferred: bytesUploaded,
-            speed: speed,
-            stage: stage,
-          );
-        },
       );
-
-      final newItem = uploadedItem.copyWith(
-        rawBytes: bytes,
-        previewText: previewText,
-        sha256Checksum: fileHash,
-        parentFolderId: targetFolderId,
-        thumbnailBytes: thumbnailBytes,
-      );
-
-      state = [newItem, ...state];
-      _uploadNotifier.completeUpload();
-
-      // Persist immediately under the current user's phone key
-      await _persistCurrentState(masterKey, userPhone);
     }
   }
 
@@ -382,41 +320,91 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     );
     if (result == null || result.files.isEmpty) return;
     final file = result.files.first;
+    final bytes = await _readPickedFile(file);
+    if (bytes == null) return;
+
+    await setVaultPassphrase(masterPassword, userPhone);
+    await _uploadBytes(
+      fileName: file.name,
+      bytes: bytes,
+      localPath: _pathOf(file),
+      folderId: targetFolderId,
+      masterKey: await _deriveMasterKey(masterPassword, userPhone),
+      userPhone: userPhone,
+    );
+  }
+
+  // PlatformFile.path throws on the web
+  static String? _pathOf(PlatformFile file) => kIsWeb ? null : file.path;
+
+  /// Returns null if the file is empty or cannot be read.
+  Future<Uint8List?> _readPickedFile(PlatformFile file) async {
     Uint8List bytes = file.bytes ?? Uint8List(0);
-    if (!kIsWeb && bytes.isEmpty && file.path != null) {
+
+    // On web/streaming or desktop if bytes were not directly attached:
+    if (bytes.isEmpty && file.readStream != null) {
       try {
-        bytes = io.File(file.path!).readAsBytesSync();
+        final builder = BytesBuilder();
+        await for (final chunk in file.readStream!) {
+          builder.add(chunk);
+        }
+        bytes = builder.toBytes();
       } catch (_) {}
     }
-    if (bytes.isEmpty) return;
-    final fileName = file.name;
+
+    final path = _pathOf(file);
+    if (bytes.isEmpty && path != null) {
+      try {
+        bytes = await io.File(path).readAsBytes();
+      } catch (_) {}
+    }
+    return bytes.isEmpty ? null : bytes;
+  }
+
+  Future<void> _uploadBytes({
+    required String fileName,
+    required Uint8List bytes,
+    required enc.Key masterKey,
+    String? localPath,
+    String? folderId,
+    String? userPhone,
+  }) async {
     final ext = fileName.contains('.') ? fileName.split('.').last.toLowerCase() : '';
 
     _uploadNotifier.startUpload(fileName: fileName, totalBytes: bytes.length);
 
     Uint8List? thumbnailBytes;
-    final isVideo = ['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v'].contains(ext);
-    final isImage = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic'].contains(ext);
-
-    if (isVideo) {
+    if (['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v'].contains(ext)) {
+      _uploadNotifier.updateProgress(
+        progress: 0.15,
+        bytesTransferred: 0,
+        speed: "Generating...",
+        stage: "🎬 Extracting Real Video Thumbnail...",
+      );
       try {
-        thumbnailBytes = await ThumbnailHelper.generateVideoThumbnail(bytes, ext, filePath: file.path);
+        thumbnailBytes = await ThumbnailHelper.generateVideoThumbnail(bytes, ext, filePath: localPath);
       } catch (_) {}
-    } else if (isImage) {
+    } else if (['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic'].contains(ext)) {
       thumbnailBytes = bytes;
     }
 
-    final fileHash = await IsolateCryptoWorker.computeSha256Checksum(bytes);
-    await setVaultPassphrase(masterPassword, userPhone);
-    final masterKey = await _deriveMasterKey(masterPassword, userPhone);
+    String? previewText;
+    if (['txt', 'md', 'json', 'csv', 'dart', 'py', 'html', 'js', 'xml', 'log'].contains(ext)) {
+      try {
+        previewText = utf8.decode(bytes);
+      } catch (_) {}
+    }
 
+    final fileHash = await IsolateCryptoWorker.computeSha256Checksum(bytes);
     final uploadedItem = await _storageService.uploadFile(
       fileName: fileName,
       fileBytes: bytes,
+      sha256: fileHash,
       masterKey: masterKey,
-      channelId: -100982736412,
+      journal: await _openJournal(masterKey, userPhone),
+      folderId: folderId,
+      localPath: localPath,
       userPhone: userPhone,
-      enableEncryption: true,
       onProgress: (progress, bytesUploaded, speed, stage) {
         _uploadNotifier.updateProgress(
           progress: progress,
@@ -429,14 +417,94 @@ class DriveController extends StateNotifier<List<DriveItem>> {
 
     final newItem = uploadedItem.copyWith(
       rawBytes: bytes,
+      previewText: previewText,
       sha256Checksum: fileHash,
-      parentFolderId: targetFolderId,
+      parentFolderId: folderId,
       thumbnailBytes: thumbnailBytes,
     );
 
     state = [newItem, ...state];
     _uploadNotifier.completeUpload();
+
+    // Persist immediately under the current user's phone key
     await _persistCurrentState(masterKey, userPhone);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Unfinished uploads
+  // ---------------------------------------------------------------------------
+
+  UploadJournal? _journal;
+  String? _journalOwner;
+  final Set<String> _resuming = {};
+
+  Future<UploadJournal?> _openJournal(enc.Key masterKey, String? phone) async {
+    final effectivePhone = phone ?? _currentPhone;
+    if (effectivePhone == null || effectivePhone.isEmpty) return null;
+    final owner = "$effectivePhone:${masterKey.base64}";
+    if (_journal == null || _journalOwner != owner) {
+      _journal = await UploadJournal.open(phone: effectivePhone, key: masterKey);
+      _journalOwner = owner;
+    }
+    return _journal;
+  }
+
+  /// Continues an unfinished upload. If the file cannot be read again, for
+  /// example in a browser, the user is asked to pick it once more.
+  Future<void> resumeUpload(String key, {required String masterPassword, String? userPhone}) async {
+    if (!_resuming.add(key)) return;
+    try {
+      resetCircuitBreaker(); // the user asked for a new attempt, do not make them wait
+      final masterKey = await _deriveMasterKey(masterPassword, userPhone);
+      final upload = (await _openJournal(masterKey, userPhone))?.find(key);
+      if (upload == null) throw Exception("This upload is no longer known. Please upload the file again.");
+
+      final bytes = await _readAgain(upload) ?? await _pickAgain(upload);
+      if (bytes == null) return;
+      await _uploadBytes(
+        fileName: upload.fileName,
+        bytes: bytes,
+        localPath: upload.localPath,
+        folderId: state.any((i) => i.id == upload.folderId) ? upload.folderId : null,
+        masterKey: masterKey,
+        userPhone: userPhone,
+      );
+    } finally {
+      _resuming.remove(key);
+    }
+  }
+
+  Future<bool> _isSameFile(PendingUpload upload, Uint8List bytes) async =>
+      bytes.length == upload.totalBytes &&
+      await IsolateCryptoWorker.computeSha256Checksum(bytes) == upload.sha256;
+
+  Future<Uint8List?> _readAgain(PendingUpload upload) async {
+    if (kIsWeb || upload.localPath == null) return null;
+    try {
+      final bytes = await io.File(upload.localPath!).readAsBytes();
+      return await _isSameFile(upload, bytes) ? bytes : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<Uint8List?> _pickAgain(PendingUpload upload) async {
+    final result = await FilePicker.platform.pickFiles(
+      dialogTitle: "Choose '${upload.fileName}' again to continue",
+      withData: true,
+    );
+    if (result == null || result.files.isEmpty) return null;
+    final bytes = await _readPickedFile(result.files.first);
+    if (bytes == null || !await _isSameFile(upload, bytes)) {
+      throw Exception("This is not the same file as '${upload.fileName}', or it has changed since.");
+    }
+    return bytes;
+  }
+
+  Future<void> discardUpload(String key, {required String masterPassword, String? userPhone}) async {
+    final masterKey = await _deriveMasterKey(masterPassword, userPhone);
+    final journal = await _openJournal(masterKey, userPhone);
+    if (journal != null) await _storageService.discardUpload(journal, key, userPhone: userPhone ?? _currentPhone);
   }
 
   // ---------------------------------------------------------------------------
@@ -494,6 +562,53 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     await _persistWithActivePassphrase();
   }
 
+  static final RegExp _forbiddenInNames = RegExp(r'[\\/:*?"<>|\x00-\x1f]');
+
+  /// Returns what is wrong with a file or folder name, or null if it is fine.
+  static String? nameProblem(String name) {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return "Enter a name.";
+    if (trimmed.length > 200) return "The name is too long.";
+    if (_forbiddenInNames.hasMatch(trimmed)) return 'A name cannot contain \\ / : * ? " < > |';
+    return null;
+  }
+
+  Future<void> renameItem(String id, String newName) async {
+    final problem = nameProblem(newName);
+    if (problem != null) throw ArgumentError(problem);
+    await _changeItem(id, (item) => item.renamed(newName.trim(), DateTime.now()));
+  }
+
+  /// Folders [id] can be moved into: not itself and nothing inside itself.
+  List<DriveItem> moveTargets(String id) {
+    final excluded = _withDescendants(id);
+    return state.where((i) => i.isFolder && !excluded.contains(i.id)).toList();
+  }
+
+  /// Moves an item into a folder, or to the top level when [folderId] is null.
+  Future<void> moveItem(String id, String? folderId) async {
+    if (folderId != null && !moveTargets(id).any((f) => f.id == folderId)) {
+      throw ArgumentError("This item cannot be moved there.");
+    }
+    await _changeItem(id, (item) => item.movedTo(folderId, DateTime.now()));
+  }
+
+  Future<void> _changeItem(String id, DriveItem Function(DriveItem item) change) async {
+    state = [for (final item in state) item.id == id ? change(item) : item];
+    await _persistWithActivePassphrase();
+  }
+
+  /// [id] and, for a folder, everything below it.
+  Set<String> _withDescendants(String id) {
+    final ids = <String>{id};
+    int before;
+    do {
+      before = ids.length;
+      ids.addAll(state.where((i) => ids.contains(i.parentFolderId)).map((i) => i.id));
+    } while (ids.length > before);
+    return ids;
+  }
+
   /// Deletes an item from local state AND permanently from Telegram Cloud
   Future<void> deleteItem(String id, {String? userPhone}) async {
     final effectivePhone = userPhone ?? _currentPhone;
@@ -501,21 +616,7 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     if (target == null) return;
 
     // Gather all items to remove (including children if deleting a folder)
-    final toRemoveIds = <String>{id};
-    if (target.isFolder) {
-      bool added;
-      do {
-        added = false;
-        for (final item in state) {
-          if (item.parentFolderId != null &&
-              toRemoveIds.contains(item.parentFolderId) &&
-              !toRemoveIds.contains(item.id)) {
-            toRemoveIds.add(item.id);
-            added = true;
-          }
-        }
-      } while (added);
-    }
+    final toRemoveIds = _withDescendants(id);
 
     final itemsToDelete = state.where((i) => toRemoveIds.contains(i.id)).toList();
     final messages = <VaultMessageRef>[];
@@ -532,14 +633,14 @@ class DriveController extends StateNotifier<List<DriveItem>> {
           messages.add(VaultMessageRef(
             messageId: c.telegramMessageId,
             chatId: c.chatId,
-            fileName: item.name,
+            fileName: item.storedName,
           ));
         }
       } else if (item.telegramMessageId != null) {
         messages.add(VaultMessageRef(
           messageId: item.telegramMessageId!,
           chatId: null,
-          fileName: item.name,
+          fileName: item.storedName,
         ));
       }
     }
@@ -586,6 +687,7 @@ class DriveController extends StateNotifier<List<DriveItem>> {
         privacy: FilePrivacy.publicWithLink,
         isLinkActive: true,
         directShareUrl: shareUrl,
+        modifiedAt: DateTime.now(),
       );
       state = state.map((i) => i.id == id ? updated : i).toList();
       await _persistWithActivePassphrase(effectivePhone);
@@ -603,6 +705,7 @@ class DriveController extends StateNotifier<List<DriveItem>> {
         privacy: FilePrivacy.privateOnly,
         isLinkActive: false,
         directShareUrl: "",
+        modifiedAt: DateTime.now(),
       );
       state = state.map((i) => i.id == id ? updated : i).toList();
       await _persistWithActivePassphrase(effectivePhone);

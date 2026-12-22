@@ -7,13 +7,16 @@ import '../../../../core/security/hardware_security_manager.dart';
 import '../../../../core/telegram/telegram_backend.dart';
 import '../../../../core/utils/file_download_helper.dart';
 import '../../../../core/utils/file_utils.dart';
+import '../../../../core/security/security_key.dart';
 import '../../../../core/telegram/bridge_session.dart';
 import '../../domain/models/drive_item.dart';
 import '../controllers/drive_controller.dart';
 import '../widgets/file_card.dart';
 import '../widgets/file_preview_dialog.dart';
 import '../widgets/storage_meter.dart';
+import '../widgets/organize_dialogs.dart';
 import '../widgets/relay_login_dialog.dart';
+import '../widgets/security_key_prompt.dart';
 import '../widgets/share_privacy_dialog.dart';
 import '../widgets/vault_passphrase_dialog.dart';
 import '../../../auth/domain/models/auth_state.dart';
@@ -38,6 +41,7 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
   String? _currentFolderId;
   String? _currentFolderName;
   bool _isSyncing = false;
+  int _securityKeyChanges = 0;
   String? _syncedPhone;
 
   @override
@@ -442,6 +446,8 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
                         },
                         onShareDirect: () => _showShareDialog(item),
                         onDownload: () => _handleFileDownload(item),
+                        onRename: () => _renameItem(item),
+                        onMove: () => _moveItem(item),
                         onDelete: () => _confirmDeleteItem(item),
                       );
                     },
@@ -471,6 +477,8 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
                   },
                   onShareDirect: () => _showShareDialog(item),
                   onDownload: () => _handleFileDownload(item),
+                  onRename: () => _renameItem(item),
+                  onMove: () => _moveItem(item),
                   onDelete: () => _confirmDeleteItem(item),
                 );
               },
@@ -495,16 +503,49 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
     final hasAnyFiles = ref.read(driveControllerProvider).isNotEmpty;
     final entered = await VaultPassphraseDialog.prompt(
       context,
+      phone: auth.phoneNumber,
       isSetup: isSetup || !hasAnyFiles,
       subtitle: customSubtitle,
     );
     if (entered != null && entered.isNotEmpty) {
       await driveCtrl.setVaultPassphrase(entered, auth.phoneNumber);
+      if (isSetup && await HardwareSecurityManager.isLockedWithSecurityKey(auth.phoneNumber)) {
+        // The security key still holds the previous passphrase
+        await HardwareSecurityManager.removeSecurityKeyLock(auth.phoneNumber, entered);
+        if (mounted) {
+          setState(() => _securityKeyChanges++);
+          ScaffoldMessenger.of(this.context).showSnackBar(const SnackBar(
+            content: Text("Passphrase changed. Turn 'Unlock with YubiKey' on again to use it with your key."),
+          ));
+        }
+      }
       if (hasAnyFiles) {
         await driveCtrl.restoreCloudManifest(entered, auth.phoneNumber);
       }
     }
     return entered;
+  }
+
+  Future<void> _renameItem(DriveItem item) async {
+    final newName = await RenameDialog.show(context, item);
+    if (newName == null || newName == item.name) return;
+    await _organize(() => ref.read(driveControllerProvider.notifier).renameItem(item.id, newName));
+  }
+
+  Future<void> _moveItem(DriveItem item) async {
+    final drive = ref.read(driveControllerProvider.notifier);
+    final target = await MoveDialog.show(context, item, drive.moveTargets(item.id));
+    if (target == null) return;
+    await _organize(() => drive.moveItem(item.id, target.folderId));
+  }
+
+  Future<void> _organize(Future<void> Function() change) async {
+    try {
+      await change();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text("$e")));
+    }
   }
 
   /// Runs [action], and once more after logging in if the Share Relay asks for it.
@@ -883,6 +924,7 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
             ),
           ),
         ),
+        if (SecurityKey.isSupported) SecurityKeyTile(key: ValueKey(_securityKeyChanges), phone: auth.phoneNumber),
         _buildSettingTile(Icons.security_rounded, "Zero-Central-Database Engine", "No server honeypots or leak vulnerabilities", AppColors.success),
         _buildSettingTile(Icons.memory_rounded, "Argon2id Memory-Hard KDF", "RFC 9106 GPU-resistant derivation", Colors.amber),
         _buildSettingTile(Icons.fingerprint_rounded, "Hardware Keystore / Secure Enclave", "Android Knox / Titan M hardware bound", Colors.cyan),

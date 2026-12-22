@@ -54,6 +54,12 @@ abstract class TelegramVaultBackend {
 
   Future<List<DriveItem>> syncFiles({String? userPhone});
 
+  /// For each message, whether it is still there.
+  Future<List<bool>> messagesExist({
+    required List<VaultMessageRef> messages,
+    String? userPhone,
+  });
+
   /// Deletes only messages that are confirmed to belong to the named vault
   /// file. Anything else sharing the same message ID must be left alone.
   Future<bool> deleteMessages({

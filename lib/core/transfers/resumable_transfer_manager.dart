@@ -2,7 +2,6 @@ import 'dart:typed_data';
 import 'package:encrypt/encrypt.dart' as enc;
 import '../network/circuit_breaker.dart';
 import '../network/load_balanced_transfer_pool.dart';
-import '../security/encrypted_vault_storage.dart';
 import '../security/isolate_crypto_worker.dart';
 
 /// Where Telegram stored an uploaded chunk
@@ -70,59 +69,12 @@ class ChunkRecord {
       );
 }
 
-/// Journal tracking in-flight and completed transfers for instant resume
-class TransferSessionJournal {
-  final String transferId;
-  final String fileName;
-  final int totalBytes;
-  final int totalChunks;
-  final Map<int, ChunkRecord> completedChunks;
-
-  TransferSessionJournal({
-    required this.transferId,
-    required this.fileName,
-    required this.totalBytes,
-    required this.totalChunks,
-    Map<int, ChunkRecord>? completedChunks,
-  }) : completedChunks = completedChunks ?? {};
-
-  bool get isComplete => completedChunks.length == totalChunks;
-  double get progress => totalChunks == 0 ? 0.0 : completedChunks.length / totalChunks;
-
-  Map<String, dynamic> toJson() => {
-        "transferId": transferId,
-        "fileName": fileName,
-        "totalBytes": totalBytes,
-        "totalChunks": totalChunks,
-        "completedChunks": completedChunks.map((k, v) => MapEntry(k.toString(), v.toJson())),
-      };
-
-  factory TransferSessionJournal.fromJson(Map<String, dynamic> json) {
-    final rawChunks = (json["completedChunks"] as Map<String, dynamic>?) ?? {};
-    final parsedChunks = <int, ChunkRecord>{};
-    rawChunks.forEach((key, val) {
-      final idx = int.tryParse(key);
-      if (idx != null) {
-        parsedChunks[idx] = ChunkRecord.fromJson(val as Map<String, dynamic>);
-      }
-    });
-
-    return TransferSessionJournal(
-      transferId: json["transferId"] as String,
-      fileName: json["fileName"] as String,
-      totalBytes: json["totalBytes"] as int,
-      totalChunks: json["totalChunks"] as int,
-      completedChunks: parsedChunks,
-    );
-  }
-}
-
 /// ResumableTransferManager
 /// ----------------------------------------------------
 /// Military-Grade Resilient File Transmission Controller
 ///
 /// Features:
-/// 1. Resumable Byte-Offset Architecture: Never restarts dropped transfers from 0%.
+/// 1. Resumable by part: finished parts are not uploaded again (see UploadJournal).
 /// 2. Isolated Crypto: Background isolate encryption avoids UI lag.
 /// 3. SHA-256 Per-Chunk Integrity Verification (Self-Healing).
 /// 4. Integrated Circuit Breaker & Adaptive Load-Balanced Pool.
@@ -138,49 +90,34 @@ class ResumableTransferManager {
 
   void resetCircuitBreaker() {
     _circuitBreaker.reset();
+    _pool.circuitBreaker.reset();
   }
 
-  /// Executes an upload with resumable state journaling and fault tolerance
+  /// Uploads the chunks that are not in [completed] yet. [onChunkDone] is called
+  /// after each one, so the caller can remember it for a later resume.
   Future<List<ChunkRecord>> executeResumableUpload({
-    required String transferId,
-    required String fileName,
     required List<Uint8List> rawChunks,
     required enc.Key masterKey,
     required Future<UploadedMessage> Function(int chunkIndex, Uint8List encryptedData, String hash) uploadFn,
+    Map<int, ChunkRecord> completed = const {},
+    void Function(Map<int, ChunkRecord> completed)? onChunkDone,
     void Function(double progress, int bytesUploaded, String speed)? onProgress,
   }) async {
     final totalChunks = rawChunks.length;
-    final totalBytes = rawChunks.fold<int>(0, (sum, c) => sum + c.length);
-
-    // 1. Recover existing transfer journal if previously interrupted
-    TransferSessionJournal journal = TransferSessionJournal(
-      transferId: transferId,
-      fileName: fileName,
-      totalBytes: totalBytes,
-      totalChunks: totalChunks,
-    );
-
-    try {
-      final savedJournalJson = await EncryptedVaultStorage.loadJournal(masterKey: masterKey);
-      if (savedJournalJson != null && savedJournalJson["transferId"] == transferId) {
-        journal = TransferSessionJournal.fromJson(savedJournalJson);
-      }
-    } catch (_) {
-      // Clean fallback if journal missing
-    }
+    final done = {...completed};
+    final resumedBytes = done.values.fold<int>(0, (sum, c) => sum + c.byteLength);
 
     final keyBytes = Uint8List.fromList(masterKey.bytes);
     final stopwatch = Stopwatch()..start();
 
-    // 2. Identify missing chunks that need to be processed
     final missingIndices = <int>[];
     for (int i = 0; i < totalChunks; i++) {
-      if (!journal.completedChunks.containsKey(i)) {
+      if (!done.containsKey(i)) {
         missingIndices.add(i);
       }
     }
 
-    // 3. Process remaining chunks through the load-balanced worker pool
+    // Process remaining chunks through the load-balanced worker pool
     final missingChunks = missingIndices.map((idx) => rawChunks[idx]).toList();
 
     await _pool.processChunks<void>(
@@ -202,34 +139,26 @@ class ResumableTransferManager {
               hash,
             ));
 
-        // Record chunk in journal
-        final record = ChunkRecord(
+        done[originalIndex] = ChunkRecord(
           index: originalIndex,
           telegramMessageId: uploaded.messageId,
           chatId: uploaded.chatId,
           sha256Hash: hash,
           byteLength: chunkBytes.length,
         );
-
-        journal.completedChunks[originalIndex] = record;
-
-        // Persist journal state atomically to encrypted local storage
-        await EncryptedVaultStorage.persistJournal(
-          journalJson: journal.toJson(),
-          masterKey: masterKey,
-        );
+        onChunkDone?.call(Map.of(done));
 
         // Compute real-time upload speed and progress
         if (onProgress != null) {
-          final completedBytes = journal.completedChunks.values.fold<int>(
+          final completedBytes = done.values.fold<int>(
             0,
             (sum, item) => sum + item.byteLength,
           );
           final elapsedSec = stopwatch.elapsedMilliseconds / 1000.0;
-          final speedMb = elapsedSec > 0 ? (completedBytes / (1024 * 1024)) / elapsedSec : 0.0;
+          final speedMb = elapsedSec > 0 ? ((completedBytes - resumedBytes) / (1024 * 1024)) / elapsedSec : 0.0;
 
           onProgress(
-            journal.progress,
+            done.length / totalChunks,
             completedBytes,
             "${speedMb.toStringAsFixed(1)} MB/s",
           );
@@ -237,10 +166,10 @@ class ResumableTransferManager {
       },
     );
 
-    // 4. Return ordered list of all chunks
+    // Return ordered list of all chunks
     final result = <ChunkRecord>[];
     for (int i = 0; i < totalChunks; i++) {
-      final chunk = journal.completedChunks[i];
+      final chunk = done[i];
       if (chunk == null) {
         throw StateError("Upload failed: Missing chunk index $i after completion.");
       }
