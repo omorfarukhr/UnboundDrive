@@ -57,7 +57,9 @@ both sides check the same values.
 ## Uploading
 
 1. The file is read piece by piece. It is split if it is larger than 50 MB.
-2. Two to six workers encrypt and send the parts in parallel. The number follows the measured speed.
+2. Workers encrypt and send the parts in parallel: two on a phone, four through the bridge. On Android, the system's
+   own AES encrypts from file to file (`CryptoChannel.kt`). Everywhere else it is done in Dart, which is much slower.
+   Progress and speed come from what Telegram has received, and 100% means that Telegram confirmed the message.
 3. After each part, `UploadJournal` saves the progress in an encrypted file on the device.
 4. The new file is added to the list, and the list is uploaded again. Before that, the list in Telegram is read and
    merged, so changes of other devices are kept. The last five lists stay in the channel.

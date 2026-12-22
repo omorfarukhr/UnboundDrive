@@ -13,6 +13,7 @@ class MainActivity : FlutterActivity() {
     private val CHANNEL = "app.unbounddrive/video_thumbnail"
     private var securityKey: SecurityKeyChannel? = null
     private var media: MediaChannel? = null
+    private var crypto: CryptoChannel? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -23,6 +24,10 @@ class MainActivity : FlutterActivity() {
 
         media = MediaChannel(this).also {
             MethodChannel(flutterEngine.dartExecutor.binaryMessenger, MediaChannel.NAME).setMethodCallHandler(it)
+        }
+
+        crypto = CryptoChannel().also {
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CryptoChannel.NAME).setMethodCallHandler(it)
         }
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
@@ -81,6 +86,7 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         securityKey?.stop()
         media?.close()
+        crypto?.close()
         super.onDestroy()
     }
 }

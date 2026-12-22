@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:unbounddrive/core/security/hardware_security_manager.dart';
 import 'package:unbounddrive/core/security/secure_vault_manifest.dart';
+import 'package:unbounddrive/core/transfers/sealed_part.dart';
 import 'package:unbounddrive/features/drive/data/vault_storage_service.dart';
 import 'package:unbounddrive/features/drive/domain/models/drive_item.dart';
 import 'package:unbounddrive/features/drive/presentation/controllers/drive_controller.dart';
@@ -55,7 +56,7 @@ void main() {
   });
 
   Future<void> put(String name) => vault.uploadChunk(
-      encryptedBytes: Uint8List(60), fileName: name, uploadId: name, chunkIndex: 0, totalChunks: 1, totalSize: 1);
+      part: SealedPart.memory(Uint8List(60), sha256: ''), fileName: name, uploadId: name, chunkIndex: 0, totalChunks: 1, totalSize: 1);
 
   group('A mistyped passphrase', () {
     test('is recognised, and a new vault is not mistaken for one', () async {

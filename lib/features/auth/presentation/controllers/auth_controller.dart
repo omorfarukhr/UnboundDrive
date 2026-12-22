@@ -54,7 +54,10 @@ class AuthController extends StateNotifier<AuthState> {
         apiId: TelegramConstants.apiId.toString(),
         apiHash: TelegramConstants.apiHash,
       );
-      state = result;
+      // If a new code is refused, the one sent before is still valid
+      state = result.status == AuthStatus.error
+          ? state.copyWith(status: AuthStatus.error, errorMessage: result.errorMessage)
+          : result;
     } catch (e) {
       state = state.copyWith(
         status: AuthStatus.error,
@@ -79,7 +82,7 @@ class AuthController extends StateNotifier<AuthState> {
         phoneCodeHash: state.phoneCodeHash!,
         code: code,
       );
-      state = result;
+      state = result.copyWith(loginCode: state.loginCode, errorMessage: result.errorMessage);
     } catch (e) {
       state = state.copyWith(
         status: AuthStatus.error,

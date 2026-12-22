@@ -18,6 +18,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from telethon import errors
 from telethon.crypto import AuthKey
 from telethon.sessions import MemorySession, SQLiteSession
+from telethon.tl import types
 
 VAULT = -1001
 OLD_VAULT = -1002
@@ -106,8 +107,9 @@ class FakeLogin:
 
     CODE, PASSWORD = "12345", "hunter2"
 
-    def __init__(self, account, has_password=False):
+    def __init__(self, account, has_password=False, kind=None):
         self.account, self.has_password = account, has_password
+        self.kind = kind or types.auth.SentCodeTypeApp(length=5)
         self.session = MemorySession()
         self.authorized = self.closed = False
 
@@ -115,7 +117,18 @@ class FakeLogin:
         return True
 
     async def send_code_request(self, phone):
-        return SimpleNamespace(phone_code_hash="telegram-secret-hash")
+        return SimpleNamespace(phone_code_hash="telegram-secret-hash", type=self.kind)
+
+    async def __call__(self, request):
+        """auth.signIn with a code that was sent by email."""
+        assert request.phone_code is None and request.phone_code_hash == "telegram-secret-hash"
+        if request.email_verification.code != self.CODE:
+            raise errors.CodeInvalidError(None)
+        return SimpleNamespace(user=SimpleNamespace(id=self.account.user_id, first_name="A", last_name=None, username=None))
+
+    async def _on_login(self, user):
+        self.authorized = True
+        return user
 
     async def sign_in(self, phone=None, code=None, phone_code_hash=None, password=None):
         if not self.authorized:
@@ -373,6 +386,27 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(bridge.active_clients["+1"]["client"], self.alice)
         self.assertTrue(clients[0].closed)
         self.assertEqual((await self.http.get("/api/auth/me", headers=self.auth())).status, 200)
+
+    async def test_the_app_learns_how_long_the_code_is(self):
+        auth = types.auth
+        for kind, length, sent_to in (
+            (auth.SentCodeTypeApp(length=5), 5, "Telegram app"),
+            (auth.SentCodeTypeSms(length=6), 6, "SMS"),
+            (auth.SentCodeTypeEmailCode(email_pattern="a***@b.c", length=6), 6, "a***@b.c"),
+            (auth.SentCodeTypeSmsWord(beginning="a"), None, "words"),
+        ):
+            self.use_login(kind=kind)
+            _, sent = await self.login_step("send_code")
+            self.assertEqual(sent["code"]["length"], length)
+            self.assertIn(sent_to, sent["code"]["sent_to"])
+
+    async def test_a_code_sent_by_email_logs_in(self):
+        self.use_login(kind=types.auth.SentCodeTypeEmailCode(email_pattern="a***@b.c", length=6))
+        _, sent = await self.login_step("send_code")
+        status, _ = await self.login_step("verify_code", phone_code_hash=sent["phone_code_hash"], code="00000")
+        self.assertEqual(status, 400)
+        status, body = await self.login_step("verify_code", phone_code_hash=sent["phone_code_hash"], code="12345")
+        self.assertEqual((status, "token" in body), (200, True))
 
     async def test_a_wrong_code_gives_no_token_even_while_logged_in(self):
         self.use_login()

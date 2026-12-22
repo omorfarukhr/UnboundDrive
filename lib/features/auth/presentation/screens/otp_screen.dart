@@ -25,7 +25,8 @@ class _OtpScreenState extends ConsumerState<OtpScreen> {
 
   void _onCodeChanged(String value) {
     final trimmed = value.trim();
-    if (trimmed.length == 5 && !ref.read(authControllerProvider).isLoading) {
+    final state = ref.read(authControllerProvider);
+    if (trimmed.length == state.loginCode?.length && !state.isLoading) {
       ref.read(authControllerProvider.notifier).verifyCode(trimmed);
     }
   }
@@ -37,9 +38,21 @@ class _OtpScreenState extends ConsumerState<OtpScreen> {
     }
   }
 
+  Future<void> _resend() async {
+    final messenger = ScaffoldMessenger.of(context);
+    _codeController.clear();
+    await ref.read(authControllerProvider.notifier).sendCode(phoneNumber: widget.phoneNumber);
+    if (mounted && ref.read(authControllerProvider).status == AuthStatus.codeSent) {
+      messenger.showSnackBar(const SnackBar(content: Text("New code sent!")));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final authState = ref.watch(authControllerProvider);
+    final code = authState.loginCode;
+    final isText = code?.isText ?? false;
+    final digits = code?.length == null ? "" : "${code!.length}-digit ";
 
     // Listen for auth state transitions
     ref.listen<AuthState>(authControllerProvider, (previous, next) {
@@ -90,7 +103,9 @@ class _OtpScreenState extends ConsumerState<OtpScreen> {
               ),
               const SizedBox(height: 8),
               Text(
-                "Telegram sent a code to your other devices or via SMS to ${widget.phoneNumber}",
+                code == null || code.sentTo.isEmpty
+                    ? "Telegram sent a login code for ${widget.phoneNumber} to your other devices or by SMS."
+                    : "Telegram sent a ${digits}code for ${widget.phoneNumber} ${code.sentTo}.",
                 style: const TextStyle(color: AppColors.textMuted, fontSize: 14, height: 1.4),
               ),
               const SizedBox(height: 32),
@@ -98,22 +113,20 @@ class _OtpScreenState extends ConsumerState<OtpScreen> {
               // Code Input Field
               TextField(
                 controller: _codeController,
-                keyboardType: TextInputType.number,
-                maxLength: 5,
+                keyboardType: isText ? TextInputType.text : TextInputType.number,
                 autofocus: true,
                 textAlign: TextAlign.center,
                 style: const TextStyle(
                   color: AppColors.textLight,
                   fontSize: 28,
                   fontWeight: FontWeight.bold,
-                  letterSpacing: 16,
+                  letterSpacing: 10,
                 ),
                 decoration: InputDecoration(
-                  counterText: "",
-                  hintText: "•••••",
+                  hintText: "•" * (code?.length ?? 5),
                   hintStyle: TextStyle(
                     color: AppColors.textMuted.withValues(alpha: 0.4),
-                    letterSpacing: 16,
+                    letterSpacing: 10,
                   ),
                 ),
                 onChanged: _onCodeChanged,
@@ -147,16 +160,7 @@ class _OtpScreenState extends ConsumerState<OtpScreen> {
               const SizedBox(height: 20),
               Center(
                 child: TextButton.icon(
-                  onPressed: authState.isLoading
-                      ? null
-                      : () {
-                          ref.read(authControllerProvider.notifier).sendCode(
-                                phoneNumber: widget.phoneNumber,
-                              );
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text("New code sent!")),
-                          );
-                        },
+                  onPressed: authState.isLoading ? null : _resend,
                   icon: const Icon(Icons.refresh_rounded, size: 16, color: AppColors.accent),
                   label: const Text(
                     "Resend code",

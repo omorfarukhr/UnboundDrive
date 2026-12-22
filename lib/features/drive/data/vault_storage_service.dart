@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math';
 import 'dart:typed_data';
 import 'package:encrypt/encrypt.dart' as enc;
 import 'package:http/http.dart' as http;
@@ -36,15 +35,23 @@ class VaultStorageService {
     TransferManager? transferManager,
     ResumableTransferManager? resumableManager,
     TelegramVaultBackend? backend,
-    this.singlePartLimit = 50 * 1024 * 1024,
-    this.partSize = 20 * 1024 * 1024,
-  })  : _transferManager = transferManager,
-        _resumableManager = resumableManager ??
+    int singlePartLimit = 50 * 1024 * 1024,
+    int partSize = 20 * 1024 * 1024,
+  }) : this._(transferManager, resumableManager, backend ?? getTelegramBackend(), singlePartLimit, partSize);
+
+  VaultStorageService._(
+    this._transferManager,
+    ResumableTransferManager? resumableManager,
+    this._backend,
+    this.singlePartLimit,
+    this.partSize,
+  ) : _resumableManager = resumableManager ??
             ResumableTransferManager(
-              pool: LoadBalancedTransferPool(maxConcurrentWorkers: 4),
+              // TDLib fills the connection with one file at a time. More of them would
+              // only mean more unfinished parts to repeat after an interruption.
+              pool: LoadBalancedTransferPool(maxConcurrentWorkers: _backend.isNativeTdlib ? 2 : 4),
               circuitBreaker: CircuitBreaker(serviceName: "MTProtoVaultEngine"),
-            ),
-        _backend = backend ?? getTelegramBackend();
+            );
 
   void resetCircuitBreaker() => _resumableManager.resetCircuitBreaker();
 
@@ -75,6 +82,7 @@ class VaultStorageService {
         totalBytes: totalSize,
         type: TransferType.upload,
         status: TransferStatus.inProgress,
+        speed: "",
         isEncrypted: true,
         createdAt: DateTime.now(),
         resumeKey: journal == null ? null : journalKey,
@@ -99,59 +107,40 @@ class VaultStorageService {
             );
       await journal?.put(pending);
 
-      onProgress?.call(
-        pending.progress,
-        pending.completedBytes,
-        "",
-        pending.completed.isEmpty
-            ? "Encrypting and uploading"
-            : "Resuming: ${pending.completed.length} of $totalChunks parts are already uploaded",
-      );
+      final waiting = pending.completed.isEmpty
+          ? "Encrypting"
+          : "Resuming: ${pending.completed.length} of $totalChunks parts are already uploaded";
+      onProgress?.call(pending.progress, pending.completedBytes, "", waiting);
 
-      final chunkStartStopwatch = Stopwatch()..start();
+      final keyBytes = Uint8List.fromList(masterKey.bytes);
       final chunkRecords = await _resumableManager.executeResumableUpload(
-        totalChunks: totalChunks,
-        readChunk: (index) => source.read(index * chunkSize, min((index + 1) * chunkSize, totalSize)),
-        masterKey: masterKey,
+        totalBytes: totalSize,
+        chunkSize: chunkSize,
+        seal: (start, end) => source.seal(start, end, keyBytes),
         completed: pending.completed,
         onChunkDone: (completed) => journal?.put(pending.withCompleted(completed)),
-        uploadFn: (chunkIdx, encryptedChunk, chunkHash) {
-          return _backend.uploadChunk(
-            encryptedBytes: encryptedChunk,
-            fileName: fileName,
-            uploadId: pending.uploadId,
-            chunkIndex: chunkIdx,
-            totalChunks: totalChunks,
-            totalSize: totalSize,
-            userPhone: userPhone,
-            onProgress: (uploadedBytes, chunkTotal) {
-              if (totalChunks == 1 && chunkTotal > 0) {
-                final ratio = (uploadedBytes / chunkTotal).clamp(0.0, 1.0);
-                final speedText = formatSpeed(uploadedBytes, chunkStartStopwatch.elapsed);
-                _transferManager?.updateProgress(
-                  id: transferId,
-                  bytesTransferred: uploadedBytes.clamp(0, totalSize),
-                  progress: ratio,
-                  speed: speedText,
-                );
-                onProgress?.call(
-                  ratio,
-                  uploadedBytes.clamp(0, totalSize),
-                  speedText,
-                  "Uploading",
-                );
-              }
-            },
-          );
-        },
-        onProgress: (progress, bytesUploaded, speed) {
+        uploadFn: (index, part, onSent) => _backend.uploadChunk(
+          part: part,
+          fileName: fileName,
+          uploadId: pending.uploadId,
+          chunkIndex: index,
+          totalChunks: totalChunks,
+          totalSize: totalSize,
+          userPhone: userPhone,
+          onProgress: (sentBytes, partBytes) => onSent(partBytes > 0 ? sentBytes / partBytes : 0),
+        ),
+        onProgress: (now) {
           _transferManager?.updateProgress(
             id: transferId,
-            bytesTransferred: bytesUploaded,
-            progress: progress,
-            speed: speed,
+            bytesTransferred: now.bytes,
+            progress: now.fraction,
+            speed: now.speed,
           );
-          onProgress?.call(progress, bytesUploaded, speed, "Uploading");
+          onProgress?.call(now.fraction, now.bytes, now.speed, switch (now.stage) {
+            UploadStage.encrypting => waiting,
+            UploadStage.sending => "Uploading to Telegram",
+            UploadStage.confirming => "Waiting for Telegram to confirm",
+          });
         },
       );
 

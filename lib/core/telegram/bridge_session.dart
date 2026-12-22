@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
+import '../../features/auth/domain/models/auth_state.dart';
 import '../constants/network_config.dart';
 
 /// The bridge does not know us (any more): the user has to log in to it.
@@ -63,11 +64,25 @@ class BridgeLogin {
   /// Proves to the bridge that we are the one who asked for the code.
   final String id;
 
-  const BridgeLogin({required this.phone, required this.id});
+  /// Where the code was sent. Null with an older bridge.
+  final LoginCode? code;
+
+  const BridgeLogin({required this.phone, required this.id, this.code});
 
   static Future<BridgeLogin> start(String phone) async {
     final data = await _post("send_code", {"phone_number": phone});
-    return BridgeLogin(phone: phone, id: data["phone_code_hash"] as String);
+    final code = data["code"] as Map<String, dynamic>?;
+    return BridgeLogin(
+      phone: phone,
+      id: data["phone_code_hash"] as String,
+      code: code == null
+          ? null
+          : LoginCode(
+              length: (code["length"] as num?)?.toInt(),
+              sentTo: code["sent_to"] as String? ?? "",
+              isText: code["is_text"] == true,
+            ),
+    );
   }
 
   /// Returns the Telegram user, or null when the account also needs its

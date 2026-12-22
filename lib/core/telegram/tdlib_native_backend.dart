@@ -6,8 +6,12 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tdlib/td_runtime.dart' as td;
 import '../../features/auth/domain/models/auth_state.dart';
+import '../constants/app_version.dart';
 import '../constants/telegram_constants.dart';
+import '../network/idle_timeout.dart';
+import '../platform/native_crypto.dart';
 import '../transfers/resumable_transfer_manager.dart';
+import '../transfers/sealed_part.dart';
 import 'http_bridge_backend.dart';
 import 'telegram_backend.dart';
 import 'vault_messages.dart';
@@ -19,6 +23,35 @@ TelegramVaultBackend createTelegramBackend() {
   // Desktop / flutter test environments fall back cleanly to HttpBridgeBackend
   return HttpBridgeBackend();
 }
+
+/// How long the code is that Telegram sent, and where. Null if [state] does not
+/// wait for a code.
+LoginCode? loginCodeOf(td.AuthorizationState state) {
+  if (state is td.AuthorizationStateWaitEmailCode) {
+    final info = state.codeInfo;
+    return LoginCode(length: _known(info.length), sentTo: "by email to ${info.emailAddressPattern}");
+  }
+  if (state is! td.AuthorizationStateWaitCode) return null;
+  return switch (state.codeInfo.type) {
+    td.AuthenticationCodeTypeTelegramMessage(:final length) =>
+      LoginCode(length: _known(length), sentTo: "to the Telegram app on your other devices"),
+    td.AuthenticationCodeTypeSms(:final length) ||
+    td.AuthenticationCodeTypeFirebaseAndroid(:final length) ||
+    td.AuthenticationCodeTypeFirebaseIos(:final length) =>
+      LoginCode(length: _known(length), sentTo: "by SMS"),
+    td.AuthenticationCodeTypeSmsWord() || td.AuthenticationCodeTypeSmsPhrase() =>
+      const LoginCode(sentTo: "by SMS. It is made of words", isText: true),
+    td.AuthenticationCodeTypeCall(:final length) =>
+      LoginCode(length: _known(length), sentTo: "in a phone call"),
+    td.AuthenticationCodeTypeMissedCall(:final length) =>
+      LoginCode(length: _known(length), sentTo: "as the last digits of the number that calls you"),
+    td.AuthenticationCodeTypeFragment(:final length, :final url) =>
+      LoginCode(length: _known(length), sentTo: "to $url"),
+    _ => const LoginCode(),
+  };
+}
+
+int? _known(int length) => length > 0 ? length : null;
 
 class TdlibNativeBackend implements TelegramVaultBackend {
   final FlutterSecureStorage _secureStorage;
@@ -142,13 +175,16 @@ class TdlibNativeBackend implements TelegramVaultBackend {
             systemLanguageCode: "en",
             deviceModel: io.Platform.isAndroid ? "Android Device" : "Mobile",
             systemVersion: io.Platform.operatingSystemVersion,
-            applicationVersion: "2.0.0",
+            applicationVersion: appVersion,
           ));
         } catch (e) {
           if (!readyCompleter.isCompleted) readyCompleter.completeError(e);
         }
       } else if (state is td.AuthorizationStateWaitPhoneNumber ||
           state is td.AuthorizationStateWaitCode ||
+          state is td.AuthorizationStateWaitEmailCode ||
+          state is td.AuthorizationStateWaitEmailAddress ||
+          state is td.AuthorizationStateWaitPremiumPurchase ||
           state is td.AuthorizationStateWaitPassword ||
           state is td.AuthorizationStateReady) {
         if (!readyCompleter.isCompleted) readyCompleter.complete();
@@ -245,18 +281,37 @@ class TdlibNativeBackend implements TelegramVaultBackend {
 
       await client.invoke(td.SetAuthenticationPhoneNumber(phoneNumber: cleanPhone));
 
-      final nextState = await _waitForAuthChange(
+      await _waitForAuthChange(
         predicate: (s) =>
             s is td.AuthorizationStateWaitCode ||
+            s is td.AuthorizationStateWaitEmailCode ||
+            s is td.AuthorizationStateWaitEmailAddress ||
+            s is td.AuthorizationStateWaitPremiumPurchase ||
             s is td.AuthorizationStateWaitPassword ||
             s is td.AuthorizationStateReady,
       );
+      // After "Resend", the state above can still describe the previous code
+      final nextState = await client.invoke(const td.GetAuthorizationState());
 
-      if (nextState is td.AuthorizationStateWaitCode) {
+      final code = loginCodeOf(nextState);
+      if (code != null) {
         return AuthState(
           status: AuthStatus.codeSent,
           phoneNumber: cleanPhone,
           phoneCodeHash: "tdlib_native",
+          loginCode: code,
+        );
+      } else if (nextState is td.AuthorizationStateWaitEmailAddress) {
+        return const AuthState(
+          status: AuthStatus.error,
+          errorMessage: "Telegram wants an email address for this account first. Set a login email in the "
+              "official Telegram app under Settings > Privacy and Security, then try again.",
+        );
+      } else if (nextState is td.AuthorizationStateWaitPremiumPurchase) {
+        return const AuthState(
+          status: AuthStatus.error,
+          errorMessage: "Telegram does not send a code to this number for free. Log in to the official "
+              "Telegram app first, then try again.",
         );
       } else if (nextState is td.AuthorizationStateWaitPassword) {
         return AuthState(
@@ -289,7 +344,9 @@ class TdlibNativeBackend implements TelegramVaultBackend {
     try {
       final client = await _ensureClientForPhone(phoneNumber);
       await client
-          .invoke(td.CheckAuthenticationCode(code: code.trim()))
+          .invoke<td.Ok>(_latestAuthState is td.AuthorizationStateWaitEmailCode
+              ? td.CheckAuthenticationEmailCode(code: td.EmailAddressAuthenticationCode(code: code.trim()))
+              : td.CheckAuthenticationCode(code: code.trim()))
           .timeout(const Duration(seconds: 25));
 
       final nextState = await _waitForAuthChange(
@@ -330,9 +387,11 @@ class TdlibNativeBackend implements TelegramVaultBackend {
         status: AuthStatus.error,
         phoneNumber: phoneNumber,
         phoneCodeHash: phoneCodeHash,
-        errorMessage: e.message == "PHONE_CODE_INVALID"
-            ? "Invalid verification code. Please check your Telegram app."
-            : "Telegram error (${e.code}): ${e.message}",
+        errorMessage: switch (e.message) {
+          "PHONE_CODE_INVALID" || "EMAIL_CODE_INVALID" || "CODE_INVALID" => "This code is not correct. Please check it.",
+          "PHONE_CODE_EXPIRED" => "This code has expired. Please request a new one.",
+          _ => "Telegram error (${e.code}): ${e.message}",
+        },
       );
     } catch (e) {
       return AuthState(
@@ -584,7 +643,7 @@ class TdlibNativeBackend implements TelegramVaultBackend {
 
   @override
   Future<UploadedMessage> uploadChunk({
-    required Uint8List encryptedBytes,
+    required SealedPart part,
     required String fileName,
     required String uploadId,
     required int chunkIndex,
@@ -599,11 +658,13 @@ class TdlibNativeBackend implements TelegramVaultBackend {
       throw StateError("No Telegram vault channel available.");
     }
 
-    final tempDir = await getTemporaryDirectory();
-    final tempFile = io.File(
-      "${tempDir.path}/ubd_up_${DateTime.now().microsecondsSinceEpoch}_$chunkIndex.ubd",
-    );
-    await tempFile.writeAsBytes(encryptedBytes, flush: true);
+    io.File? tempFile;
+    if (part.path == null) {
+      tempFile = await NativeCrypto.temporaryFile("up");
+      await tempFile.writeAsBytes(await part.bytes(), flush: true);
+    }
+    final filePath = part.path ?? tempFile!.path;
+    final totalBytes = await io.File(filePath).length();
 
     final caption = buildVaultCaption(
       fileName: fileName,
@@ -616,9 +677,9 @@ class TdlibNativeBackend implements TelegramVaultBackend {
       final messageId = await _sendDocumentWithProgress(
         client: client,
         chatId: chatId,
-        filePath: tempFile.path,
+        filePath: filePath,
         caption: caption,
-        totalBytes: encryptedBytes.length,
+        totalBytes: totalBytes,
         onProgress: onProgress,
       );
       return UploadedMessage(messageId: toServerMessageId(messageId), chatId: chatId);
@@ -626,6 +687,8 @@ class TdlibNativeBackend implements TelegramVaultBackend {
 
     try {
       return await sendTo(primaryChatId);
+    } on TimeoutException {
+      rethrow; // the connection is the problem, not the channel
     } catch (e) {
       // Fallback to Saved Messages if channel upload fails due to permission/channel error
       if (_savedMessagesChatId != null && _savedMessagesChatId != primaryChatId) {
@@ -634,7 +697,7 @@ class TdlibNativeBackend implements TelegramVaultBackend {
       rethrow;
     } finally {
       try {
-        if (await tempFile.exists()) await tempFile.delete();
+        await tempFile?.delete();
       } catch (_) {}
     }
   }
@@ -652,8 +715,11 @@ class TdlibNativeBackend implements TelegramVaultBackend {
     final sentCompleter = Completer<int>();
     final bufferedSucceeded = <int, int>{};
     final bufferedFailed = <int, String>{};
+    final idle = IdleTimeout(const Duration(minutes: 3));
 
     final sub = client.updates.listen((update) {
+      // Telegram may send another part first, so any upload counts
+      if (update is td.UpdateFile && update.file.remote.isUploadingActive) idle.touch();
       if (update is td.UpdateMessageSendSucceeded) {
         if (tempMessageId == null) {
           bufferedSucceeded[update.oldMessageId] = update.message.id;
@@ -699,9 +765,17 @@ class TdlibNativeBackend implements TelegramVaultBackend {
         return pendingMsg.id;
       }
 
-      final finalMsgId = await sentCompleter.future.timeout(const Duration(minutes: 10));
-      onProgress?.call(totalBytes, totalBytes);
-      return finalMsgId;
+      try {
+        final finalMsgId = await idle.wait(sentCompleter.future);
+        onProgress?.call(totalBytes, totalBytes);
+        return finalMsgId;
+      } on TimeoutException {
+        // Otherwise it is sent later as well, next to the new attempt
+        client
+            .invoke(td.DeleteMessages(chatId: chatId, messageIds: [tempMessageId], revoke: true))
+            .ignore();
+        throw TimeoutException("The connection to Telegram is too slow or was lost");
+      }
     } finally {
       await sub.cancel();
     }

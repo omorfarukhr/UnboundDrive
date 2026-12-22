@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../app/theme/app_colors.dart';
+import '../../../../core/constants/app_version.dart';
 import '../../../../core/constants/network_config.dart';
 import '../../../../core/telegram/telegram_backend.dart';
 import '../../../../core/utils/file_utils.dart';
@@ -875,6 +876,10 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
           "Encrypted before upload",
           "File contents and the folder list use AES-256. Telegram can still see file names.",
           AppColors.success,
+        ),
+        const SizedBox(height: 8),
+        const Center(
+          child: Text("Version $appVersion", style: TextStyle(color: AppColors.textMuted, fontSize: 12)),
         ),
       ],
     );

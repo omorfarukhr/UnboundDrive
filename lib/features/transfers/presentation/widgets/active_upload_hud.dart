@@ -173,8 +173,10 @@ class ActiveUploadHUD extends ConsumerWidget {
                 children: [
                   Row(
                     children: [
-                      const Icon(Icons.bolt_rounded, size: 14, color: Colors.amberAccent),
-                      const SizedBox(width: 2),
+                      if (uploadState.speed.isNotEmpty) ...[
+                        const Icon(Icons.bolt_rounded, size: 14, color: Colors.amberAccent),
+                        const SizedBox(width: 2),
+                      ],
                       Text(
                         uploadState.speed,
                         style: const TextStyle(

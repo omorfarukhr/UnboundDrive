@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:unbounddrive/core/telegram/http_bridge_backend.dart';
 import 'package:unbounddrive/core/telegram/vault_messages.dart';
 import 'package:unbounddrive/core/transfers/resumable_transfer_manager.dart';
+import 'package:unbounddrive/core/transfers/sealed_part.dart';
 import 'package:unbounddrive/features/drive/domain/models/drive_item.dart';
 
 const vaultChat = -1001;
@@ -20,9 +21,12 @@ class FakeVault extends HttpBridgeBackend {
   int? failAfter;
   bool manifestOffline = false;
 
+  /// Runs while a part is on its way, for example to report progress.
+  Future<void> Function(int chunkIndex, void Function(int uploadedBytes, int totalBytes) onProgress)? whileSending;
+
   @override
   Future<UploadedMessage> uploadChunk({
-    required Uint8List encryptedBytes,
+    required SealedPart part,
     required String fileName,
     required String uploadId,
     required int chunkIndex,
@@ -33,7 +37,9 @@ class FakeVault extends HttpBridgeBackend {
   }) async {
     if (failAfter != null && failAfter! <= 0) throw Exception("offline");
     if (failAfter != null) failAfter = failAfter! - 1;
+    await whileSending?.call(chunkIndex, onProgress ?? (a, b) {});
     uploads++;
+    final encryptedBytes = await part.bytes();
     final id = _nextId++;
     messages[id] = (
       VaultMessage(
