@@ -13,6 +13,8 @@ class TelegramAuthService {
 
   bool get isNativeTdlib => _backend.isNativeTdlib;
 
+  Stream<void> get sessionExpired => _backend.sessionExpired;
+
   /// Fast local check on app startup
   Future<bool> hasActiveSession() async {
     final prefs = await SharedPreferences.getInstance();

@@ -6,6 +6,7 @@ enum AuthStatus {
   waitingFor2FA,
   verifying2FA,
   authenticated,
+  loggedOut,
   error,
 }
 

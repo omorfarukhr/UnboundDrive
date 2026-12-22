@@ -7,17 +7,18 @@ import '../../../../core/security/hardware_security_manager.dart';
 import '../../../../core/telegram/telegram_backend.dart';
 import '../../../../core/utils/file_download_helper.dart';
 import '../../../../core/utils/file_utils.dart';
+import '../../../../core/telegram/bridge_session.dart';
 import '../../domain/models/drive_item.dart';
 import '../controllers/drive_controller.dart';
 import '../widgets/file_card.dart';
 import '../widgets/file_preview_dialog.dart';
 import '../widgets/storage_meter.dart';
+import '../widgets/relay_login_dialog.dart';
 import '../widgets/share_privacy_dialog.dart';
 import '../widgets/vault_passphrase_dialog.dart';
 import '../../../auth/domain/models/auth_state.dart';
 import '../../../auth/presentation/controllers/auth_controller.dart';
 import '../../../backup/presentation/screens/backup_settings_screen.dart';
-import '../../../auth/presentation/screens/login_screen.dart';
 import '../../../transfers/presentation/screens/transfer_center_screen.dart';
 import '../../../transfers/presentation/widgets/active_upload_hud.dart';
 import '../../../transfers/data/active_upload_notifier.dart';
@@ -64,6 +65,12 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
   @override
   Widget build(BuildContext context) {
     ref.listen<AuthState>(authControllerProvider, (previous, next) {
+      if (next.status == AuthStatus.loggedOut) {
+        // UnboundDriveApp swaps the root screen to LoginScreen
+        ref.read(driveControllerProvider.notifier).clearCache();
+        Navigator.of(context).popUntil((route) => route.isFirst);
+        return;
+      }
       if (next.phoneNumber != null &&
           next.phoneNumber!.isNotEmpty &&
           next.phoneNumber != _syncedPhone) {
@@ -500,6 +507,16 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
     return entered;
   }
 
+  /// Runs [action], and once more after logging in if the Share Relay asks for it.
+  Future<T> _withRelayLogin<T>(String? phone, Future<T> Function() action) async {
+    try {
+      return await action();
+    } on BridgeLoginRequired {
+      if (phone == null || !mounted || !await RelayLoginDialog.show(context, phone)) rethrow;
+      return await action();
+    }
+  }
+
   void _confirmDeleteItem(DriveItem item) {
     showDialog(
       context: context,
@@ -524,15 +541,18 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
             style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent, foregroundColor: Colors.white),
             onPressed: () async {
               Navigator.pop(ctx);
-              final auth = ref.read(authControllerProvider);
-              await ref.read(driveControllerProvider.notifier).deleteItem(
-                item.id,
-                userPhone: auth.phoneNumber,
-              );
-              if (mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text("Deleted ${item.name} from Telegram Cloud")),
+              final phone = ref.read(authControllerProvider).phoneNumber;
+              String message = "Deleted ${item.name} from Telegram Cloud";
+              try {
+                await _withRelayLogin(
+                  phone,
+                  () => ref.read(driveControllerProvider.notifier).deleteItem(item.id, userPhone: phone),
                 );
+              } catch (e) {
+                message = "Could not delete ${item.name}: $e";
+              }
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
               }
             },
             child: const Text("Delete"),
@@ -942,13 +962,6 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
             onPressed: () async {
               Navigator.pop(ctx);
               await ref.read(authControllerProvider.notifier).logout();
-              await ref.read(driveControllerProvider.notifier).clearCache();
-              if (mounted) {
-                Navigator.of(context).pushAndRemoveUntil(
-                  MaterialPageRoute(builder: (_) => const LoginScreen()),
-                  (route) => false,
-                );
-              }
             },
             child: const Text("Log Out"),
           ),
@@ -989,11 +1002,14 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
           item: item,
           onPrivacyChanged: (privacy) async {
             final auth = ref.read(authControllerProvider);
-            final updated = await ref.read(driveControllerProvider.notifier).setPrivacy(
-              item.id,
-              privacy,
-              masterPassword: pass,
-              userPhone: auth.phoneNumber,
+            final updated = await _withRelayLogin(
+              auth.phoneNumber,
+              () => ref.read(driveControllerProvider.notifier).setPrivacy(
+                    item.id,
+                    privacy,
+                    masterPassword: pass,
+                    userPhone: auth.phoneNumber,
+                  ),
             );
             if (mounted) {
               final message = privacy == FilePrivacy.publicWithLink

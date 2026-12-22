@@ -10,7 +10,9 @@ import '../../../../core/security/hardware_security_manager.dart';
 import '../../../../core/security/isolate_crypto_worker.dart';
 import '../../../../core/security/secure_vault_manifest.dart';
 import '../../../../core/security/zero_knowledge_crypto.dart';
+import '../../../../core/telegram/bridge_session.dart';
 import '../../../../core/telegram/telegram_backend.dart';
+import '../../../../core/telegram/vault_messages.dart';
 import '../../../../core/transfers/resumable_transfer_manager.dart';
 import '../../../../core/utils/file_chunker.dart';
 import '../../transfers/data/transfer_manager.dart';
@@ -47,6 +49,7 @@ class VaultStorageService {
     void Function(double progress, int bytesUploaded, String speed, String stage)? onProgress,
   }) async {
     final transferId = "tx_${DateTime.now().millisecondsSinceEpoch}_${fileName.hashCode}";
+    final uploadId = DateTime.now().microsecondsSinceEpoch.toRadixString(36);
     final totalSize = fileBytes.length;
     final fileExt = fileName.contains('.') ? fileName.split('.').last : '';
 
@@ -91,6 +94,7 @@ class VaultStorageService {
           return _backend.uploadChunk(
             encryptedBytes: encryptedChunk,
             fileName: fileName,
+            uploadId: uploadId,
             chunkIndex: chunkIdx,
             totalChunks: rawChunks.length,
             totalSize: totalSize,
@@ -207,13 +211,25 @@ class VaultStorageService {
 
       final sortedChunks = List<ChunkRecord>.from(effectiveChunks)
         ..sort((a, b) => a.index.compareTo(b.index));
+      for (int i = 0; i < sortedChunks.length; i++) {
+        if (sortedChunks[i].index != i) {
+          throw StateError(
+            "'${item.name}' is incomplete in Telegram: part ${i + 1} is missing or duplicated.",
+          );
+        }
+      }
 
       final fileData = await _resumableManager.executeResumableDownload(
         chunkRecords: sortedChunks,
         masterKey: masterKey,
         fallbackKeys: fallbackKeys,
-        downloadFn: (messageId) => _backend.downloadChunk(
-          messageId: messageId,
+        downloadFn: (chunk) => _backend.downloadChunk(
+          message: VaultMessageRef(
+            messageId: chunk.telegramMessageId,
+            chatId: chunk.chatId,
+            fileName: item.name,
+            partCount: sortedChunks.length,
+          ),
           userPhone: userPhone,
         ),
         onProgress: (progress, speed) {
@@ -241,10 +257,10 @@ class VaultStorageService {
 
   /// Deletes file message(s) permanently from Telegram Cloud
   Future<bool> deleteTelegramMessages({
-    required List<int> messageIds,
+    required List<VaultMessageRef> messages,
     String? userPhone,
   }) {
-    return _backend.deleteMessages(messageIds: messageIds, userPhone: userPhone);
+    return _backend.deleteMessages(messages: messages, userPhone: userPhone);
   }
 
   /// Creates a Zero-Knowledge Public Share Link via the configured open-source Share Relay
@@ -284,31 +300,25 @@ class VaultStorageService {
             "totalChunks": rawChunks.length.toString(),
             "fileName": item.name,
             "totalSize": totalSize.toString(),
-            "phone": userPhone,
           },
         );
-        final headers = <String, String>{
-          "Content-Type": "application/octet-stream",
-          "X-Phone": userPhone,
-        };
 
         try {
-          final resp = await http
-              .post(uri, headers: headers, body: sealed)
-              .timeout(const Duration(seconds: 120));
+          final resp = await BridgeSession.send(
+            userPhone,
+            (auth) => http
+                .post(uri, headers: {"Content-Type": "application/octet-stream", ...auth}, body: sealed)
+                .timeout(const Duration(seconds: 120)),
+          );
 
           if (resp.statusCode != 200) {
             throw Exception("Share Relay rejected upload: HTTP ${resp.statusCode}");
           }
         } on TimeoutException {
-          throw Exception(
-            "Share Relay unreachable at ${NetworkConfig.relayOrigin}. Configure a public Share Relay URL in Settings for offline browser links on mobile data.",
-          );
+          throw Exception(NetworkConfig.unreachableMessage);
         } catch (e) {
           if (e.toString().contains("SocketException") || e.toString().contains("Connection")) {
-            throw Exception(
-              "Cannot reach Share Relay at ${NetworkConfig.relayOrigin}. Set your public Share Relay URL in Settings -> Share Relay URL.",
-            );
+            throw Exception(NetworkConfig.unreachableMessage);
           }
           rethrow;
         }
@@ -320,7 +330,8 @@ class VaultStorageService {
     return "${NetworkConfig.relayOrigin}/s/$shareId#k=$shareKeyB64Url";
   }
 
-  /// Revokes a Public Share Link and purges share messages from Telegram & relay cache
+  /// Revokes a Public Share Link and purges share messages from Telegram & relay cache.
+  /// Returns false if the link may still work.
   Future<bool> revokePublicShare({
     required String shareUrl,
     String? userPhone,
@@ -332,19 +343,19 @@ class VaultStorageService {
       if (shareId.isEmpty) return false;
 
       final uri = Uri.parse("${NetworkConfig.driveUrl}/revoke_share");
-      final headers = <String, String>{"Content-Type": "application/json"};
-      if (userPhone != null && userPhone.isNotEmpty) {
-        headers["X-Phone"] = userPhone;
-      }
-
-      final resp = await http
-          .post(
-            uri,
-            headers: headers,
-            body: jsonEncode({"share_id": shareId, "phone_number": userPhone ?? ""}),
-          )
-          .timeout(const Duration(seconds: 30));
+      final resp = await BridgeSession.send(
+        userPhone,
+        (auth) => http
+            .post(
+              uri,
+              headers: {"Content-Type": "application/json", ...auth},
+              body: jsonEncode({"share_id": shareId}),
+            )
+            .timeout(const Duration(seconds: 30)),
+      );
       return resp.statusCode == 200;
+    } on BridgeLoginRequired {
+      rethrow;
     } catch (_) {
       return false;
     }

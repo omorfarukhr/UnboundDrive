@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../data/telegram_auth_service.dart';
 import '../../domain/models/auth_state.dart';
@@ -13,9 +14,26 @@ final authControllerProvider = StateNotifierProvider<AuthController, AuthState>(
 
 class AuthController extends StateNotifier<AuthState> {
   final TelegramAuthService _authService;
+  late final StreamSubscription<void> _expirySubscription;
 
   AuthController(this._authService) : super(const AuthState()) {
+    _expirySubscription = _authService.sessionExpired.listen((_) => _onSessionExpired());
     checkActiveSession();
+  }
+
+  void _onSessionExpired() {
+    // A late answer to an old request must not interrupt a login in progress
+    if (!state.isAuthenticated && state.status != AuthStatus.initial) return;
+    state = const AuthState(
+      status: AuthStatus.loggedOut,
+      errorMessage: "Your session has ended. Please log in again.",
+    );
+  }
+
+  @override
+  void dispose() {
+    _expirySubscription.cancel();
+    super.dispose();
   }
 
   Future<void> checkActiveSession() async {
@@ -91,7 +109,7 @@ class AuthController extends StateNotifier<AuthState> {
 
   Future<void> logout() async {
     await _authService.logout();
-    state = const AuthState();
+    state = const AuthState(status: AuthStatus.loggedOut);
   }
 
   void resetError() {

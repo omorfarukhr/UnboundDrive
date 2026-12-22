@@ -11,6 +11,7 @@ import '../constants/telegram_constants.dart';
 import '../transfers/resumable_transfer_manager.dart';
 import 'http_bridge_backend.dart';
 import 'telegram_backend.dart';
+import 'vault_messages.dart';
 
 TelegramVaultBackend createTelegramBackend() {
   if (io.Platform.isAndroid || io.Platform.isIOS) {
@@ -52,6 +53,9 @@ class TdlibNativeBackend implements TelegramVaultBackend {
 
   @override
   bool get isNativeTdlib => true;
+
+  @override
+  Stream<void> get sessionExpired => const Stream.empty();
 
   String _digitsOnly(String phone) => phone.replaceAll(RegExp(r'\D'), '');
 
@@ -559,9 +563,10 @@ class TdlibNativeBackend implements TelegramVaultBackend {
   }
 
   @override
-  Future<int> uploadChunk({
+  Future<UploadedMessage> uploadChunk({
     required Uint8List encryptedBytes,
     required String fileName,
+    required String uploadId,
     required int chunkIndex,
     required int totalChunks,
     required int totalSize,
@@ -580,30 +585,31 @@ class TdlibNativeBackend implements TelegramVaultBackend {
     );
     await tempFile.writeAsBytes(encryptedBytes, flush: true);
 
-    final caption = totalChunks == 1
-        ? "#unbound_vault $fileName"
-        : "#unbound_chunk $fileName [part ${chunkIndex + 1}/$totalChunks]";
+    final caption = buildVaultCaption(
+      fileName: fileName,
+      chunkIndex: chunkIndex,
+      totalChunks: totalChunks,
+      uploadId: uploadId,
+    );
 
-    try {
-      return await _sendDocumentWithProgress(
+    Future<UploadedMessage> sendTo(int chatId) async {
+      final messageId = await _sendDocumentWithProgress(
         client: client,
-        chatId: primaryChatId,
+        chatId: chatId,
         filePath: tempFile.path,
         caption: caption,
         totalBytes: encryptedBytes.length,
         onProgress: onProgress,
       );
+      return UploadedMessage(messageId: toServerMessageId(messageId), chatId: chatId);
+    }
+
+    try {
+      return await sendTo(primaryChatId);
     } catch (e) {
       // Fallback to Saved Messages if channel upload fails due to permission/channel error
       if (_savedMessagesChatId != null && _savedMessagesChatId != primaryChatId) {
-        return await _sendDocumentWithProgress(
-          client: client,
-          chatId: _savedMessagesChatId!,
-          filePath: tempFile.path,
-          caption: caption,
-          totalBytes: encryptedBytes.length,
-          onProgress: onProgress,
-        );
+        return await sendTo(_savedMessagesChatId!);
       }
       rethrow;
     } finally {
@@ -692,33 +698,78 @@ class TdlibNativeBackend implements TelegramVaultBackend {
     return null;
   }
 
+  List<int> _candidateChatIds() => <int>{
+        ..._allVaultChatIds,
+        if (_vaultChatId != null) _vaultChatId!,
+        if (_savedMessagesChatId != null) _savedMessagesChatId!,
+      }.toList();
+
+  VaultMessage? _toVaultMessage(td.Message msg) {
+    // Still uploading: its ID is temporary and stops existing once it is sent
+    if (msg.sendingState != null) return null;
+    final content = msg.content;
+    String caption;
+    String fileName;
+    int size;
+    if (content is td.MessageDocument) {
+      caption = content.caption.text;
+      fileName = content.document.fileName;
+      size = content.document.document.size;
+    } else if (content is td.MessageVideo) {
+      caption = content.caption.text;
+      fileName = content.video.fileName;
+      size = content.video.video.size;
+    } else if (content is td.MessageAudio) {
+      caption = content.caption.text;
+      fileName = content.audio.fileName;
+      size = content.audio.audio.size;
+    } else if (content is td.MessagePhoto && content.photo.sizes.isNotEmpty) {
+      caption = content.caption.text;
+      fileName = "Photo_${msg.id}.jpg";
+      size = content.photo.sizes.last.photo.size;
+    } else {
+      return null;
+    }
+    return VaultMessage(
+      messageId: toServerMessageId(msg.id),
+      chatId: msg.chatId,
+      caption: caption,
+      fileName: fileName,
+      size: size,
+      date: DateTime.fromMillisecondsSinceEpoch(msg.date * 1000),
+      isPhoto: content is td.MessagePhoto,
+    );
+  }
+
+  /// Finds the message [ref] points at. The same message ID can exist in
+  /// several chats, see [VaultMessage.matches].
+  Future<td.Message?> _findVaultMessage(td.TdClient client, VaultMessageRef ref) async {
+    for (final chatId in _candidateChatIds()) {
+      if (ref.chatId != null && ref.chatId != chatId) continue;
+      try {
+        final msg = await client.invoke(
+          td.GetMessage(chatId: chatId, messageId: toTdlibMessageId(ref.messageId)),
+        );
+        if (_toVaultMessage(msg)?.matches(ref) ?? false) return msg;
+      } catch (_) {}
+    }
+    return null;
+  }
+
   @override
   Future<Uint8List> downloadChunk({
-    required int messageId,
+    required VaultMessageRef message,
     String? userPhone,
   }) async {
     final client = await _getReadyClient(userPhone);
-    final candidates = <int>{
-      ..._allVaultChatIds,
-      if (_vaultChatId != null) _vaultChatId!,
-      if (_savedMessagesChatId != null) _savedMessagesChatId!,
-    }.toList();
-
-    td.Message? targetMsg;
-    for (final chatId in candidates) {
-      try {
-        targetMsg = await client.invoke(td.GetMessage(chatId: chatId, messageId: messageId));
-        break;
-      } catch (_) {}
-    }
-
+    final targetMsg = await _findVaultMessage(client, message);
     if (targetMsg == null) {
-      throw Exception("Telegram message $messageId not found (404).");
+      throw Exception("'${message.fileName}' was not found in Telegram, or some of its parts are missing (404).");
     }
 
     final fileObj = _extractFileFromMessage(targetMsg);
     if (fileObj == null) {
-      throw Exception("Message $messageId has no downloadable media.");
+      throw Exception("Message ${message.messageId} has no downloadable media.");
     }
 
     final downloaded = await client.invoke(
@@ -742,19 +793,15 @@ class TdlibNativeBackend implements TelegramVaultBackend {
   @override
   Future<List<DriveItem>> syncFiles({String? userPhone}) async {
     final client = await _getReadyClient(userPhone);
-    final candidates = <int>{
-      ..._allVaultChatIds,
-      if (_vaultChatId != null) _vaultChatId!,
-      if (_savedMessagesChatId != null) _savedMessagesChatId!,
-    }.toList();
+    final messages = <VaultMessage>[];
 
-    final fileMap = <String, _SyncGroup>{};
-    final partRegex = RegExp(r'\[part\s+(\d+)\s*/\s*(\d+)\]');
-
-    for (final chatId in candidates) {
+    for (final chatId in _candidateChatIds()) {
+      // The vault must be read in full or multi-part files look incomplete.
+      // Saved Messages can hold years of unrelated chat, so only its recent part.
+      final maxMessages = chatId == _savedMessagesChatId ? 500 : 5000;
       int fromMsgId = 0;
       int seenCount = 0;
-      for (int page = 0; page < 25; page++) {
+      while (seenCount < maxMessages) {
         td.Messages history;
         try {
           history = await client
@@ -771,133 +818,31 @@ class TdlibNativeBackend implements TelegramVaultBackend {
         }
         if (history.messages.isEmpty) break;
         final nextFromId = history.messages.last.id;
-        if (nextFromId == fromMsgId && page > 0) break;
+        if (nextFromId == fromMsgId) break;
         fromMsgId = nextFromId;
-
-        for (final msg in history.messages) {
-          seenCount++;
-          final content = msg.content;
-          String caption = "";
-          String rawFileName = "";
-          int fileSize = 0;
-          bool isPhoto = false;
-
-          if (content is td.MessageDocument) {
-            caption = content.caption.text;
-            rawFileName = content.document.fileName;
-            fileSize = content.document.document.size;
-          } else if (content is td.MessageVideo) {
-            caption = content.caption.text;
-            rawFileName = content.video.fileName;
-            fileSize = content.video.video.size;
-          } else if (content is td.MessageAudio) {
-            caption = content.caption.text;
-            rawFileName = content.audio.fileName;
-            fileSize = content.audio.audio.size;
-          } else if (content is td.MessagePhoto && content.photo.sizes.isNotEmpty) {
-            caption = content.caption.text;
-            final largest = content.photo.sizes.last.photo;
-            fileSize = largest.size;
-            rawFileName = "Photo_${msg.id}.jpg";
-            isPhoto = true;
-          } else {
-            continue;
-          }
-
-          if (caption.contains("#unbound_manifest_v1") || caption.contains("#unbound_share")) {
-            continue;
-          }
-
-          String fileName = "";
-          if (caption.contains("#unbound_vault")) {
-            fileName = caption.replaceAll("#unbound_vault", "").trim().split(" [part").first.trim();
-          } else if (caption.contains("#unbound_chunk")) {
-            fileName = caption.replaceAll("#unbound_chunk", "").trim().split(" [part").first.trim();
-          } else if (rawFileName.isNotEmpty) {
-            fileName = rawFileName.replaceAll(".ubd", "");
-          } else if (caption.trim().isNotEmpty) {
-            fileName = caption.trim().split('\n').first;
-          } else if (isPhoto) {
-            fileName = "Photo_${msg.id}.jpg";
-          }
-
-          if (fileName.isEmpty || fileName == "vault_ledger") {
-            continue;
-          }
-
-          final match = partRegex.firstMatch(caption);
-          final partIndex = match != null ? int.parse(match.group(1)!) - 1 : 0;
-          final totalParts = match != null ? int.parse(match.group(2)!) : 1;
-          final msgDate = DateTime.fromMillisecondsSinceEpoch(msg.date * 1000);
-
-          final chunk = ChunkRecord(
-            index: partIndex,
-            telegramMessageId: msg.id,
-            sha256Hash: "tg_verified",
-            byteLength: fileSize,
-          );
-
-          final existing = fileMap[fileName];
-          if (existing == null) {
-            fileMap[fileName] = _SyncGroup(
-              minId: msg.id,
-              totalParts: totalParts,
-              totalSize: fileSize,
-              date: msgDate,
-              chunksByIndex: {partIndex: chunk},
-            );
-          } else if (totalParts > 1 &&
-              caption.contains("[part") &&
-              !existing.chunksByIndex.containsKey(partIndex)) {
-            existing.chunksByIndex[partIndex] = chunk;
-            existing.totalSize += fileSize;
-            if (msg.id < existing.minId) existing.minId = msg.id;
-          }
-        }
-        if (seenCount >= 500) break;
+        seenCount += history.messages.length;
+        messages.addAll(history.messages.map(_toVaultMessage).nonNulls);
       }
     }
-
-    final items = <DriveItem>[];
-    for (final entry in fileMap.entries) {
-      final name = entry.key;
-      final group = entry.value;
-      final ext = name.contains(".") ? name.split(".").last.toLowerCase() : "";
-      final orderedKeys = group.chunksByIndex.keys.toList()..sort();
-      final orderedChunks = orderedKeys.map((k) => group.chunksByIndex[k]!).toList();
-
-      items.add(DriveItem(
-        id: "tg_file_${group.minId}",
-        name: name,
-        size: group.totalSize,
-        extension: ext,
-        isFolder: false,
-        isEncrypted: true,
-        uploadDate: group.date,
-        telegramMessageId: group.minId,
-        chunks: orderedChunks,
-      ));
-    }
-    return items;
+    return groupVaultMessages(messages);
   }
 
   @override
-  Future<bool> deleteMessages({required List<int> messageIds, String? userPhone}) async {
-    if (messageIds.isEmpty) return true;
+  Future<bool> deleteMessages({required List<VaultMessageRef> messages, String? userPhone}) async {
+    if (messages.isEmpty) return true;
     try {
       final client = await _getReadyClient(userPhone);
-      for (final chatId in {
-        ..._allVaultChatIds,
-        if (_vaultChatId != null) _vaultChatId!,
-        if (_savedMessagesChatId != null) _savedMessagesChatId!,
-      }) {
-        try {
-          await client.invoke(td.DeleteMessages(
-            chatId: chatId,
-            messageIds: messageIds,
-            revoke: true,
-          ));
-        } catch (_) {}
+      final idsByChat = <int, List<int>>{};
+      for (final ref in messages) {
+        final msg = await _findVaultMessage(client, ref);
+        if (msg != null) idsByChat.putIfAbsent(msg.chatId, () => []).add(msg.id);
+      }
+      for (final entry in idsByChat.entries) {
+        await client.invoke(td.DeleteMessages(
+          chatId: entry.key,
+          messageIds: entry.value,
+          revoke: true,
+        ));
       }
       return true;
     } catch (_) {
@@ -977,20 +922,4 @@ class TdlibNativeBackend implements TelegramVaultBackend {
       return null;
     }
   }
-}
-
-class _SyncGroup {
-  int minId;
-  int totalParts;
-  int totalSize;
-  DateTime date;
-  final Map<int, ChunkRecord> chunksByIndex;
-
-  _SyncGroup({
-    required this.minId,
-    required this.totalParts,
-    required this.totalSize,
-    required this.date,
-    required this.chunksByIndex,
-  });
 }

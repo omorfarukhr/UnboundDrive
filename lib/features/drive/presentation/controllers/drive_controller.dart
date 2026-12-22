@@ -11,6 +11,8 @@ import '../../../../core/security/encrypted_vault_storage.dart';
 import '../../../../core/security/hardware_security_manager.dart';
 import '../../../../core/security/isolate_crypto_worker.dart';
 import '../../../../core/security/secure_vault_manifest.dart';
+import '../../../../core/telegram/vault_messages.dart';
+import '../../../../core/transfers/resumable_transfer_manager.dart';
 import '../../../../core/utils/thumbnail/thumbnail_helper.dart';
 import '../../../transfers/data/active_upload_notifier.dart';
 import '../../../transfers/data/transfer_manager.dart';
@@ -184,7 +186,6 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     final effectivePhone = phone ?? _currentPhone;
     try {
       await _persistLedgerCache(effectivePhone);
-      final compactItems = state.map((i) => i.copyWith(thumbnailBytes: null)).toList();
       final manifest = SecureVaultManifest(
         lastUpdated: DateTime.now(),
         channelId: -100982736412,
@@ -195,13 +196,8 @@ class DriveController extends StateNotifier<List<DriveItem>> {
         masterKey: masterKey,
       );
       // Mirror lightweight encrypted manifest to Telegram Vault channel in background
-      final cloudManifest = SecureVaultManifest(
-        lastUpdated: DateTime.now(),
-        channelId: -100982736412,
-        items: compactItems,
-      );
       unawaited(_storageService.syncLedgerToTelegram(
-        manifest: cloudManifest,
+        manifest: manifest,
         masterKey: masterKey,
         userPhone: effectivePhone,
       ));
@@ -522,7 +518,7 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     }
 
     final itemsToDelete = state.where((i) => toRemoveIds.contains(i.id)).toList();
-    final msgIds = <int>{};
+    final messages = <VaultMessageRef>[];
     for (final item in itemsToDelete) {
       if (item.isPublic && item.directShareUrl != null && item.directShareUrl!.isNotEmpty) {
         await _storageService.revokePublicShare(
@@ -530,21 +526,30 @@ class DriveController extends StateNotifier<List<DriveItem>> {
           userPhone: effectivePhone,
         );
       }
-      if (item.telegramMessageId != null) {
-        msgIds.add(item.telegramMessageId!);
-      }
-      if (item.chunks != null) {
-        for (final c in item.chunks!) {
-          msgIds.add(c.telegramMessageId);
+      final chunks = item.chunks ?? const <ChunkRecord>[];
+      if (chunks.isNotEmpty) {
+        for (final c in chunks) {
+          messages.add(VaultMessageRef(
+            messageId: c.telegramMessageId,
+            chatId: c.chatId,
+            fileName: item.name,
+          ));
         }
+      } else if (item.telegramMessageId != null) {
+        messages.add(VaultMessageRef(
+          messageId: item.telegramMessageId!,
+          chatId: null,
+          fileName: item.name,
+        ));
       }
     }
 
-    if (msgIds.isNotEmpty) {
-      await _storageService.deleteTelegramMessages(
-        messageIds: msgIds.toList(),
+    if (messages.isNotEmpty) {
+      final deleted = await _storageService.deleteTelegramMessages(
+        messages: messages,
         userPhone: effectivePhone,
       );
+      if (!deleted) throw Exception("Telegram could not be reached. Nothing was removed from the list.");
     }
 
     state = state.where((item) => !toRemoveIds.contains(item.id)).toList();
@@ -587,10 +592,12 @@ class DriveController extends StateNotifier<List<DriveItem>> {
       return updated;
     } else {
       if (target.directShareUrl != null && target.directShareUrl!.isNotEmpty) {
-        await _storageService.revokePublicShare(
+        final revoked = await _storageService.revokePublicShare(
           shareUrl: target.directShareUrl!,
           userPhone: effectivePhone,
         );
+        // Showing "private" now would hide that the link still works
+        if (!revoked) throw Exception("The public link could not be turned off. Please try again.");
       }
       final updated = target.copyWith(
         privacy: FilePrivacy.privateOnly,
@@ -613,26 +620,7 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     try {
       final syncedItems = await _storageService.syncFiles(userPhone: effectivePhone);
       if (syncedItems.isNotEmpty) {
-        // Build map from current state, preserving folders, real chunk SHA-256s,
-        // share status, rawBytes, thumbnails, and parentFolderId.
-        final existingMap = {for (var i in state) i.name: i};
-        for (final item in syncedItems) {
-          final existing = existingMap[item.name];
-          if (existing != null && !existing.isFolder) {
-            final sameMsgId = existing.telegramMessageId == item.telegramMessageId &&
-                existing.chunks != null &&
-                existing.chunks!.isNotEmpty;
-            existingMap[item.name] = existing.copyWith(
-              size: item.size > 0 ? item.size : existing.size,
-              telegramMessageId: item.telegramMessageId ?? existing.telegramMessageId,
-              chunks: sameMsgId ? existing.chunks : (item.chunks ?? existing.chunks),
-              uploadDate: item.uploadDate,
-            );
-          } else if (existing == null) {
-            existingMap[item.name] = item;
-          }
-        }
-        state = existingMap.values.toList();
+        state = mergeSyncedItems(state, syncedItems);
         await _persistLedgerCache(effectivePhone);
       }
     } catch (_) {}

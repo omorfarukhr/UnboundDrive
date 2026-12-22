@@ -5,23 +5,52 @@ import '../network/load_balanced_transfer_pool.dart';
 import '../security/encrypted_vault_storage.dart';
 import '../security/isolate_crypto_worker.dart';
 
+/// Where Telegram stored an uploaded chunk
+class UploadedMessage {
+  final int messageId;
+  final int? chatId;
+
+  const UploadedMessage({required this.messageId, this.chatId});
+}
+
 /// Metadata for an individual uploaded chunk
 class ChunkRecord {
+  static final RegExp _sha256Hex = RegExp(r'^[a-fA-F0-9]{64}$');
+
   final int index;
   final int telegramMessageId;
+
+  /// Chat holding the message. Message IDs repeat across chats, so without this
+  /// the ID alone does not identify a message. Null in records saved by older
+  /// versions.
+  final int? chatId;
   final String sha256Hash;
   final int byteLength;
 
   const ChunkRecord({
     required this.index,
     required this.telegramMessageId,
+    this.chatId,
     required this.sha256Hash,
     required this.byteLength,
   });
 
+  /// True when [sha256Hash] was computed from the file during upload, rather
+  /// than being a placeholder from a sync.
+  bool get hasRealHash => _sha256Hex.hasMatch(sha256Hash);
+
+  ChunkRecord withChatId(int? chatId) => ChunkRecord(
+        index: index,
+        telegramMessageId: telegramMessageId,
+        chatId: chatId,
+        sha256Hash: sha256Hash,
+        byteLength: byteLength,
+      );
+
   Map<String, dynamic> toJson() => {
         "index": index,
         "telegramMessageId": telegramMessageId,
+        if (chatId != null) "chatId": chatId,
         "sha256Hash": sha256Hash,
         "byteLength": byteLength,
       };
@@ -31,6 +60,7 @@ class ChunkRecord {
         telegramMessageId: (json["telegramMessageId"] as num?)?.toInt() ??
             (json["telegram_message_id"] as num?)?.toInt() ??
             0,
+        chatId: (json["chatId"] as num?)?.toInt(),
         sha256Hash: (json["sha256Hash"] as String?) ??
             (json["sha256_hash"] as String?) ??
             "tg_verified",
@@ -116,7 +146,7 @@ class ResumableTransferManager {
     required String fileName,
     required List<Uint8List> rawChunks,
     required enc.Key masterKey,
-    required Future<int> Function(int chunkIndex, Uint8List encryptedData, String hash) uploadFn,
+    required Future<UploadedMessage> Function(int chunkIndex, Uint8List encryptedData, String hash) uploadFn,
     void Function(double progress, int bytesUploaded, String speed)? onProgress,
   }) async {
     final totalChunks = rawChunks.length;
@@ -166,7 +196,7 @@ class ResumableTransferManager {
         );
 
         // Upload chunk to Telegram via network callback
-        final telegramMsgId = await _circuitBreaker.execute(() => uploadFn(
+        final uploaded = await _circuitBreaker.execute(() => uploadFn(
               originalIndex,
               encryptedChunk,
               hash,
@@ -175,7 +205,8 @@ class ResumableTransferManager {
         // Record chunk in journal
         final record = ChunkRecord(
           index: originalIndex,
-          telegramMessageId: telegramMsgId,
+          telegramMessageId: uploaded.messageId,
+          chatId: uploaded.chatId,
           sha256Hash: hash,
           byteLength: chunkBytes.length,
         );
@@ -219,8 +250,6 @@ class ResumableTransferManager {
     return result;
   }
 
-  static final RegExp _sha256HexPattern = RegExp(r'^[a-fA-F0-9]{64}$');
-
   static bool _isUbdEnvelope(Uint8List bytes) {
     return bytes.length >= 52 &&
         bytes[0] == 0x55 && // 'U'
@@ -234,7 +263,7 @@ class ResumableTransferManager {
     required List<ChunkRecord> chunkRecords,
     required enc.Key masterKey,
     List<enc.Key> fallbackKeys = const [],
-    required Future<Uint8List> Function(int messageId) downloadFn,
+    required Future<Uint8List> Function(ChunkRecord chunk) downloadFn,
     void Function(double progress, String speed)? onProgress,
   }) async {
     final totalChunks = chunkRecords.length;
@@ -257,7 +286,7 @@ class ResumableTransferManager {
         while (true) {
           try {
             // Fetch chunk from Telegram
-            final encryptedBytes = await _circuitBreaker.execute(() => downloadFn(record.telegramMessageId));
+            final encryptedBytes = await _circuitBreaker.execute(() => downloadFn(record));
 
             Uint8List plaintext;
             if (_isUbdEnvelope(encryptedBytes)) {
@@ -298,7 +327,7 @@ class ResumableTransferManager {
             }
 
             // Strictly verify SHA-256 only when record holds a real 64-char SHA-256 digest
-            if (_sha256HexPattern.hasMatch(record.sha256Hash)) {
+            if (record.hasRealHash) {
               final calculatedHash = await IsolateCryptoWorker.computeSha256Checksum(plaintext);
               if (calculatedHash.toLowerCase() != record.sha256Hash.toLowerCase()) {
                 throw StateError("SHA-256 integrity mismatch on chunk ${record.index}");

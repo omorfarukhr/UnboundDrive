@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -8,7 +9,9 @@ import '../../features/drive/domain/models/drive_item.dart';
 import '../constants/network_config.dart';
 import '../constants/telegram_constants.dart';
 import '../transfers/resumable_transfer_manager.dart';
+import 'bridge_session.dart';
 import 'telegram_backend.dart';
+import 'vault_messages.dart';
 
 TelegramVaultBackend createTelegramBackend() => HttpBridgeBackend();
 
@@ -29,6 +32,30 @@ class HttpBridgeBackend implements TelegramVaultBackend {
   @override
   bool get isNativeTdlib => false;
 
+  final StreamController<void> _sessionExpired = StreamController<void>.broadcast();
+  BridgeLogin? _login;
+
+  @override
+  Stream<void> get sessionExpired => _sessionExpired.stream;
+
+  Future<void> _expireSession() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_keySessionActive, false);
+    _sessionExpired.add(null);
+  }
+
+  Future<http.Response> _send(
+    String? phone,
+    Future<http.Response> Function(Map<String, String> headers) request,
+  ) async {
+    try {
+      return await BridgeSession.send(phone, request);
+    } on BridgeLoginRequired {
+      await _expireSession();
+      rethrow;
+    }
+  }
+
   @override
   Future<AuthState?> restoreSession() async {
     try {
@@ -37,6 +64,10 @@ class HttpBridgeBackend implements TelegramVaultBackend {
       final phone = prefs.getString(_keyPhone);
 
       if (!isActive || phone == null || phone.isEmpty) {
+        return null;
+      }
+      if (!await BridgeSession.exists(phone)) {
+        await _expireSession();
         return null;
       }
 
@@ -65,32 +96,14 @@ class HttpBridgeBackend implements TelegramVaultBackend {
     await _secureStorage.write(key: TelegramConstants.keyApiHash, value: apiHash);
 
     try {
-      final response = await http
-          .post(
-            Uri.parse("${NetworkConfig.authUrl}/send_code"),
-            headers: {"Content-Type": "application/json"},
-            body: jsonEncode({"phone_number": cleanPhone}),
-          )
-          .timeout(const Duration(seconds: 25));
-
-      final data = jsonDecode(response.body);
-      if (response.statusCode == 200 && data["status"] == "ok") {
-        return AuthState(
-          status: AuthStatus.codeSent,
-          phoneNumber: cleanPhone,
-          phoneCodeHash: data["phone_code_hash"],
-        );
-      } else {
-        return AuthState(
-          status: AuthStatus.error,
-          errorMessage: data["message"] ?? "Failed to send Telegram code.",
-        );
-      }
-    } catch (_) {
+      final login = _login = await BridgeLogin.start(cleanPhone);
       return AuthState(
-        status: AuthStatus.error,
-        errorMessage: "Cannot reach Telegram Bridge at ${NetworkConfig.relayOrigin}.",
+        status: AuthStatus.codeSent,
+        phoneNumber: cleanPhone,
+        phoneCodeHash: login.id,
       );
+    } catch (e) {
+      return AuthState(status: AuthStatus.error, errorMessage: "$e");
     }
   }
 
@@ -99,69 +112,9 @@ class HttpBridgeBackend implements TelegramVaultBackend {
     required String phoneNumber,
     required String phoneCodeHash,
     required String code,
-  }) async {
-    try {
-      final response = await http
-          .post(
-            Uri.parse("${NetworkConfig.authUrl}/verify_code"),
-            headers: {"Content-Type": "application/json"},
-            body: jsonEncode({
-              "phone_number": phoneNumber,
-              "phone_code_hash": phoneCodeHash,
-              "code": code,
-            }),
-          )
-          .timeout(const Duration(seconds: 25));
-
-      final data = jsonDecode(response.body);
-      if (data["status"] == "2fa_required") {
-        return AuthState(
-          status: AuthStatus.waitingFor2FA,
-          phoneNumber: phoneNumber,
-          phoneCodeHash: phoneCodeHash,
-        );
-      } else if (response.statusCode == 200 && data["status"] == "authenticated") {
-        final user = data["user"] ?? {};
-        final firstName = user["first_name"] as String? ?? "";
-        final lastName = user["last_name"] as String? ?? "";
-        final username = user["username"] as String?;
-        final userId = user["id"]?.toString();
-        final channelId = user["vault_channel_id"] as int?;
-
-        await _saveUserSession(
-          phone: phoneNumber,
-          firstName: firstName,
-          lastName: lastName,
-          username: username,
-          telegramUserId: userId,
-          vaultChannelId: channelId,
-        );
-
-        return AuthState(
-          status: AuthStatus.authenticated,
-          phoneNumber: phoneNumber,
-          vaultChannelId: channelId,
-          userName: firstName,
-          lastName: lastName,
-          username: username,
-          telegramUserId: userId,
-        );
-      } else {
-        return AuthState(
-          status: AuthStatus.error,
-          phoneNumber: phoneNumber,
-          phoneCodeHash: phoneCodeHash,
-          errorMessage: data["message"] ?? "Invalid verification code.",
-        );
-      }
-    } catch (e) {
-      return AuthState(
-        status: AuthStatus.error,
-        phoneNumber: phoneNumber,
-        phoneCodeHash: phoneCodeHash,
-        errorMessage: "Network error communicating with Telegram Bridge: $e",
-      );
-    }
+  }) {
+    final login = _login = BridgeLogin(phone: phoneNumber, id: phoneCodeHash);
+    return _finishStep(login, () => login.submitCode(code));
   }
 
   @override
@@ -169,54 +122,58 @@ class HttpBridgeBackend implements TelegramVaultBackend {
     required String phoneNumber,
     required String password,
   }) async {
+    final login = _login;
+    if (login == null || login.phone != phoneNumber) {
+      return const AuthState(
+        status: AuthStatus.error,
+        errorMessage: "Login expired. Please request a new code.",
+      );
+    }
+    return _finishStep(login, () => login.submitPassword(password));
+  }
+
+  Future<AuthState> _finishStep(
+    BridgeLogin login,
+    Future<Map<String, dynamic>?> Function() step,
+  ) async {
     try {
-      final response = await http
-          .post(
-            Uri.parse("${NetworkConfig.authUrl}/verify_2fa"),
-            headers: {"Content-Type": "application/json"},
-            body: jsonEncode({"phone_number": phoneNumber, "password": password}),
-          )
-          .timeout(const Duration(seconds: 25));
-
-      final data = jsonDecode(response.body);
-      if (response.statusCode == 200 && data["status"] == "authenticated") {
-        final user = data["user"] ?? {};
-        final firstName = user["first_name"] as String? ?? "";
-        final lastName = user["last_name"] as String? ?? "";
-        final username = user["username"] as String?;
-        final userId = user["id"]?.toString();
-        final channelId = user["vault_channel_id"] as int?;
-
-        await _saveUserSession(
-          phone: phoneNumber,
-          firstName: firstName,
-          lastName: lastName,
-          username: username,
-          telegramUserId: userId,
-          vaultChannelId: channelId,
-        );
-
+      final user = await step();
+      if (user == null) {
         return AuthState(
-          status: AuthStatus.authenticated,
-          phoneNumber: phoneNumber,
-          vaultChannelId: channelId,
-          userName: firstName,
-          lastName: lastName,
-          username: username,
-          telegramUserId: userId,
-        );
-      } else {
-        return AuthState(
-          status: AuthStatus.error,
-          phoneNumber: phoneNumber,
-          errorMessage: data["message"] ?? "Incorrect 2FA password.",
+          status: AuthStatus.waitingFor2FA,
+          phoneNumber: login.phone,
+          phoneCodeHash: login.id,
         );
       }
+      _login = null;
+      final firstName = user["first_name"] as String? ?? "";
+      final lastName = user["last_name"] as String? ?? "";
+      final username = user["username"] as String?;
+      final userId = user["id"]?.toString();
+      final channelId = (user["vault_channel_id"] as num?)?.toInt();
+      await _saveUserSession(
+        phone: login.phone,
+        firstName: firstName,
+        lastName: lastName,
+        username: username,
+        telegramUserId: userId,
+        vaultChannelId: channelId,
+      );
+      return AuthState(
+        status: AuthStatus.authenticated,
+        phoneNumber: login.phone,
+        vaultChannelId: channelId,
+        userName: firstName,
+        lastName: lastName,
+        username: username,
+        telegramUserId: userId,
+      );
     } catch (e) {
       return AuthState(
         status: AuthStatus.error,
-        phoneNumber: phoneNumber,
-        errorMessage: "Network error verifying 2FA: $e",
+        phoneNumber: login.phone,
+        phoneCodeHash: login.id,
+        errorMessage: "$e",
       );
     }
   }
@@ -238,7 +195,6 @@ class HttpBridgeBackend implements TelegramVaultBackend {
     if (telegramUserId != null) await prefs.setString(_keyTelegramUserId, telegramUserId);
     if (vaultChannelId != null) await prefs.setInt(_keyVaultChannelId, vaultChannelId);
 
-    await _secureStorage.write(key: TelegramConstants.keySessionToken, value: "auth_token_$phone");
     if (vaultChannelId != null) {
       await _secureStorage.write(key: TelegramConstants.keyVaultChannelId, value: vaultChannelId.toString());
     }
@@ -250,15 +206,15 @@ class HttpBridgeBackend implements TelegramVaultBackend {
     final phone = phoneNumber ?? prefs.getString(_keyPhone);
     try {
       if (phone != null && phone.isNotEmpty) {
-        await http
-            .post(
-              Uri.parse("${NetworkConfig.authUrl}/logout"),
-              headers: {"Content-Type": "application/json", "X-Phone": phone},
-              body: jsonEncode({"phone_number": phone}),
-            )
-            .timeout(const Duration(seconds: 4));
+        await BridgeSession.send(
+          phone,
+          (headers) => http
+              .post(Uri.parse("${NetworkConfig.authUrl}/logout"), headers: headers)
+              .timeout(const Duration(seconds: 10)),
+        );
       }
     } catch (_) {}
+    if (phone != null) await BridgeSession.clear(phone);
 
     await prefs.remove(_keySessionActive);
     await prefs.remove(_keyPhone);
@@ -273,9 +229,10 @@ class HttpBridgeBackend implements TelegramVaultBackend {
   }
 
   @override
-  Future<int> uploadChunk({
+  Future<UploadedMessage> uploadChunk({
     required Uint8List encryptedBytes,
     required String fileName,
+    required String uploadId,
     required int chunkIndex,
     required int totalChunks,
     required int totalSize,
@@ -284,13 +241,11 @@ class HttpBridgeBackend implements TelegramVaultBackend {
   }) async {
     final queryParams = <String, String>{
       "fileName": fileName,
+      "uploadId": uploadId,
       "chunkIndex": chunkIndex.toString(),
       "totalChunks": totalChunks.toString(),
       "totalSize": totalSize.toString(),
     };
-    if (userPhone != null && userPhone.isNotEmpty) {
-      queryParams["phone"] = userPhone;
-    }
     final uri = Uri.parse("${NetworkConfig.driveUrl}/upload_chunk").replace(queryParameters: queryParams);
     final headers = <String, String>{
       "Content-Type": "application/octet-stream",
@@ -299,19 +254,21 @@ class HttpBridgeBackend implements TelegramVaultBackend {
       "X-File-Name": Uri.encodeComponent(fileName),
       "X-File-Size": totalSize.toString(),
     };
-    if (userPhone != null && userPhone.isNotEmpty) {
-      headers["X-Phone"] = userPhone;
-    }
 
-    final response = await http
-        .post(uri, headers: headers, body: encryptedBytes)
-        .timeout(const Duration(seconds: 300));
+    final response = await _send(
+      userPhone,
+      (auth) => http
+          .post(uri, headers: {...headers, ...auth}, body: encryptedBytes)
+          .timeout(const Duration(seconds: 300)),
+    );
 
     if (response.statusCode == 200) {
       final data = jsonDecode(response.body);
       final msgId = (data["telegram_message_id"] as num?)?.toInt() ??
           (data["telegramMessageId"] as num?)?.toInt();
-      if (msgId != null && msgId > 0) return msgId;
+      if (msgId != null && msgId > 0) {
+        return UploadedMessage(messageId: msgId, chatId: (data["chat_id"] as num?)?.toInt());
+      }
       throw Exception("Bridge response missing telegram_message_id");
     } else if (response.statusCode == 429) {
       final data = jsonDecode(response.body);
@@ -324,22 +281,25 @@ class HttpBridgeBackend implements TelegramVaultBackend {
 
   @override
   Future<Uint8List> downloadChunk({
-    required int messageId,
+    required VaultMessageRef message,
     String? userPhone,
   }) async {
-    final queryParams = <String, String>{"message_id": messageId.toString()};
-    if (userPhone != null && userPhone.isNotEmpty) {
-      queryParams["phone"] = userPhone;
-    }
+    final queryParams = <String, String>{
+      "message_id": toServerMessageId(message.messageId).toString(),
+      "file_name": message.fileName,
+      if (message.chatId != null) "chat_id": message.chatId.toString(),
+      if (message.partCount != null) "part_count": message.partCount.toString(),
+    };
     final uri = Uri.parse("${NetworkConfig.driveUrl}/download_chunk").replace(queryParameters: queryParams);
-    final headers = <String, String>{};
-    if (userPhone != null && userPhone.isNotEmpty) {
-      headers["X-Phone"] = userPhone;
-    }
 
-    final response = await http.get(uri, headers: headers).timeout(const Duration(seconds: 300));
+    final response = await _send(
+      userPhone,
+      (auth) => http.get(uri, headers: auth).timeout(const Duration(seconds: 300)),
+    );
     if (response.statusCode == 200) {
       return response.bodyBytes;
+    } else if (response.statusCode == 404) {
+      throw Exception("'${message.fileName}' was not found in Telegram, or some of its parts are missing (404).");
     } else {
       throw Exception("MTProto bridge download error: ${response.statusCode}");
     }
@@ -347,79 +307,58 @@ class HttpBridgeBackend implements TelegramVaultBackend {
 
   @override
   Future<List<DriveItem>> syncFiles({String? userPhone}) async {
-    final queryParams = <String, String>{};
-    if (userPhone != null && userPhone.isNotEmpty) {
-      queryParams["phone"] = userPhone;
-    }
-    final uri = Uri.parse("${NetworkConfig.driveUrl}/sync").replace(
-      queryParameters: queryParams.isEmpty ? null : queryParams,
+    // The bridge scans the whole vault, not just the latest messages
+    final response = await _send(
+      userPhone,
+      (auth) => http
+          .get(Uri.parse("${NetworkConfig.driveUrl}/sync"), headers: auth)
+          .timeout(const Duration(seconds: 60)),
     );
-    final headers = <String, String>{};
-    if (userPhone != null && userPhone.isNotEmpty) {
-      headers["X-Phone"] = userPhone;
-    }
-    final response = await http.get(uri, headers: headers).timeout(const Duration(seconds: 20));
     if (response.statusCode != 200) return const [];
 
     final data = jsonDecode(response.body);
-    final rawItems = (data["items"] as List<dynamic>?) ?? [];
-    final syncedItems = <DriveItem>[];
-    for (final r in rawItems) {
-      if (r is! Map<String, dynamic>) continue;
-      final rawChunks = (r["chunks"] as List<dynamic>?) ?? [];
-      final parsedChunks = <ChunkRecord>[];
-      for (final c in rawChunks) {
-        try {
-          if (c is Map<String, dynamic>) {
-            parsedChunks.add(ChunkRecord.fromJson(c));
-          }
-        } catch (_) {}
-      }
-      final msgId = (r["telegramMessageId"] as num?)?.toInt() ??
-          (r["telegram_message_id"] as num?)?.toInt();
-      final size = (r["size"] as num?)?.toInt() ?? 0;
-
-      if (parsedChunks.isEmpty && msgId != null) {
-        parsedChunks.add(ChunkRecord(
-          index: 0,
-          telegramMessageId: msgId,
-          sha256Hash: "tg_verified",
-          byteLength: size,
-        ));
-      }
-
-      syncedItems.add(DriveItem(
-        id: r["id"]?.toString() ?? "tg_file_$msgId",
-        name: r["name"]?.toString() ?? "Telegram File",
-        size: size,
-        extension: r["extension"]?.toString() ?? "",
-        isFolder: r["isFolder"] as bool? ?? false,
-        isEncrypted: r["isEncrypted"] as bool? ?? true,
-        uploadDate: DateTime.tryParse(r["uploadDate"]?.toString() ?? "") ?? DateTime.now(),
-        telegramMessageId: msgId,
-        directShareUrl: r["directShareUrl"]?.toString(),
-        chunks: parsedChunks.isEmpty ? null : parsedChunks,
+    final messages = <VaultMessage>[];
+    for (final m in (data["messages"] as List<dynamic>?) ?? const []) {
+      if (m is! Map<String, dynamic>) continue;
+      final id = (m["id"] as num?)?.toInt();
+      final chatId = (m["chat_id"] as num?)?.toInt();
+      if (id == null || chatId == null) continue;
+      messages.add(VaultMessage(
+        messageId: id,
+        chatId: chatId,
+        caption: m["caption"]?.toString() ?? "",
+        fileName: m["file_name"]?.toString() ?? "",
+        size: (m["size"] as num?)?.toInt() ?? 0,
+        date: DateTime.tryParse(m["date"]?.toString() ?? "")?.toLocal() ?? DateTime.now(),
       ));
     }
-    return syncedItems;
+    return groupVaultMessages(messages);
   }
 
   @override
-  Future<bool> deleteMessages({required List<int> messageIds, String? userPhone}) async {
-    if (messageIds.isEmpty) return true;
+  Future<bool> deleteMessages({required List<VaultMessageRef> messages, String? userPhone}) async {
+    if (messages.isEmpty) return true;
     try {
       final uri = Uri.parse("${NetworkConfig.driveUrl}/delete");
-      final headers = <String, String>{"Content-Type": "application/json"};
-      if (userPhone != null && userPhone.isNotEmpty) {
-        headers["X-Phone"] = userPhone;
-      }
-      final response = await http
-          .post(
-            uri,
-            headers: headers,
-            body: jsonEncode({"phone_number": userPhone ?? "", "message_ids": messageIds}),
-          )
-          .timeout(const Duration(seconds: 30));
+      final response = await _send(
+        userPhone,
+        (auth) => http
+            .post(
+              uri,
+              headers: {"Content-Type": "application/json", ...auth},
+              body: jsonEncode({
+                "messages": [
+                  for (final m in messages)
+                    {
+                      "message_id": toServerMessageId(m.messageId),
+                      "chat_id": m.chatId,
+                      "file_name": m.fileName,
+                    },
+                ],
+              }),
+            )
+            .timeout(const Duration(seconds: 30)),
+      );
       return response.statusCode == 200;
     } catch (_) {
       return false;
@@ -430,12 +369,12 @@ class HttpBridgeBackend implements TelegramVaultBackend {
   Future<bool> syncManifest({required Uint8List manifestEnvelope, String? userPhone}) async {
     try {
       final uri = Uri.parse("${NetworkConfig.driveUrl}/sync_manifest");
-      final headers = <String, String>{"Content-Type": "application/octet-stream"};
-      if (userPhone != null && userPhone.isNotEmpty) headers["X-Phone"] = userPhone;
-
-      final response = await http
-          .post(uri, headers: headers, body: manifestEnvelope)
-          .timeout(const Duration(seconds: 25));
+      final response = await _send(
+        userPhone,
+        (auth) => http
+            .post(uri, headers: {"Content-Type": "application/octet-stream", ...auth}, body: manifestEnvelope)
+            .timeout(const Duration(seconds: 25)),
+      );
       return response.statusCode == 200;
     } catch (_) {
       return false;
@@ -445,17 +384,12 @@ class HttpBridgeBackend implements TelegramVaultBackend {
   @override
   Future<Uint8List?> fetchManifest({String? userPhone}) async {
     try {
-      final queryParams = <String, String>{};
-      if (userPhone != null && userPhone.isNotEmpty) {
-        queryParams["phone"] = userPhone;
-      }
-      final uri = Uri.parse("${NetworkConfig.driveUrl}/get_manifest").replace(
-        queryParameters: queryParams.isEmpty ? null : queryParams,
+      final response = await _send(
+        userPhone,
+        (auth) => http
+            .get(Uri.parse("${NetworkConfig.driveUrl}/get_manifest"), headers: auth)
+            .timeout(const Duration(seconds: 25)),
       );
-      final headers = <String, String>{};
-      if (userPhone != null && userPhone.isNotEmpty) headers["X-Phone"] = userPhone;
-
-      final response = await http.get(uri, headers: headers).timeout(const Duration(seconds: 25));
       if (response.statusCode == 200 && response.bodyBytes.isNotEmpty) {
         return response.bodyBytes;
       }

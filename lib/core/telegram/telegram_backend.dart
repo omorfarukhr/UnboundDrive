@@ -1,12 +1,17 @@
 import 'dart:typed_data';
 import '../../features/auth/domain/models/auth_state.dart';
 import '../../features/drive/domain/models/drive_item.dart';
+import '../transfers/resumable_transfer_manager.dart';
 import 'telegram_backend_stub.dart'
     if (dart.library.io) 'tdlib_native_backend.dart'
     if (dart.library.html) 'http_bridge_backend.dart' as impl;
+import 'vault_messages.dart';
 
 abstract class TelegramVaultBackend {
   bool get isNativeTdlib;
+
+  /// Fires when the login stopped being valid and the user has to log in again.
+  Stream<void> get sessionExpired;
 
   Future<AuthState?> restoreSession();
 
@@ -29,9 +34,12 @@ abstract class TelegramVaultBackend {
 
   Future<void> logout({String? phoneNumber});
 
-  Future<int> uploadChunk({
+  /// [uploadId] is shared by all chunks of one upload and differs between
+  /// uploads, so parts of two files with the same name are never mixed up.
+  Future<UploadedMessage> uploadChunk({
     required Uint8List encryptedBytes,
     required String fileName,
+    required String uploadId,
     required int chunkIndex,
     required int totalChunks,
     required int totalSize,
@@ -40,14 +48,16 @@ abstract class TelegramVaultBackend {
   });
 
   Future<Uint8List> downloadChunk({
-    required int messageId,
+    required VaultMessageRef message,
     String? userPhone,
   });
 
   Future<List<DriveItem>> syncFiles({String? userPhone});
 
+  /// Deletes only messages that are confirmed to belong to the named vault
+  /// file. Anything else sharing the same message ID must be left alone.
   Future<bool> deleteMessages({
-    required List<int> messageIds,
+    required List<VaultMessageRef> messages,
     String? userPhone,
   });
 

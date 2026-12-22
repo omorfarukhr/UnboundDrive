@@ -43,6 +43,10 @@ class NetworkConfig {
     }
   }
 
+  static String get unreachableMessage =>
+      "Cannot reach the bridge at $relayOrigin. Check that it is running"
+      "${kIsWeb ? "." : " with --lan, or set your Share Relay URL in Settings."}";
+
   static String get bridgeBaseUrl => "$relayOrigin/api";
   static String get authUrl => "$bridgeBaseUrl/auth";
   static String get driveUrl => "$bridgeBaseUrl/drive";
