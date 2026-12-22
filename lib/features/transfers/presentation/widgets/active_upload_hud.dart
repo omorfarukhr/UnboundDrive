@@ -101,7 +101,11 @@ class ActiveUploadHUD extends ConsumerWidget {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          uploadState.stage,
+                          isError
+                              ? (uploadState.error ?? uploadState.stage)
+                              : uploadState.stage,
+                          maxLines: isError ? 3 : 2,
+                          overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             color: isError
                                 ? Colors.redAccent.shade100

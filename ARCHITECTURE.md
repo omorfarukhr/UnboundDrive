@@ -81,9 +81,10 @@ UnboundDrive eliminates this vulnerability entirely through a **Zero-Central-Dat
 
 ## 3. Pillar 3: Fault Tolerance & Self-Healing Resilience
 ### 3.1 Resumable State Journaling
-- In unstable mobile network conditions (switching 5G -> Wi-Fi, tunnels, battery optimization backgrounding), uploads never restart from 0%.
-- `ResumableTransferManager` commits completed chunk receipts to an encrypted local journal (`transfer_journal.ubd`).
-- If an interruption occurs at 95% of a 2GB file, resuming skips the 95% confirmed chunks and immediately picks up at chunk 96%.
+- In unstable mobile network conditions (switching 5G -> Wi-Fi, tunnels, battery optimization backgrounding), uploads of large files continue with the missing parts.
+- `UploadJournal` records every finished part in an encrypted file on the device (`uploads_<account>.ubd`).
+- An interrupted upload is listed in the Transfer Center. Resuming checks that the finished parts still exist in Telegram and sends only the missing ones.
+- Files up to 50 MB are a single Telegram file, so they start over.
 
 ### 3.2 Circuit Breaker Pattern (`CircuitBreaker`)
 - Implements a 3-state circuit breaker (`Closed`, `Open`, `HalfOpen`):

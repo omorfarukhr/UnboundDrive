@@ -11,9 +11,14 @@ import java.io.FileOutputStream
 
 class MainActivity : FlutterActivity() {
     private val CHANNEL = "app.unbounddrive/video_thumbnail"
+    private var securityKey: SecurityKeyChannel? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+
+        securityKey = SecurityKeyChannel(this).also {
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SecurityKeyChannel.NAME).setMethodCallHandler(it)
+        }
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
@@ -59,5 +64,10 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+    }
+
+    override fun onDestroy() {
+        securityKey?.stop()
+        super.onDestroy()
     }
 }

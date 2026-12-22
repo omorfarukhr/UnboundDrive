@@ -28,7 +28,7 @@ class SecureVaultManifest {
     required this.items,
   });
 
-  Map<String, dynamic> toJson() => {
+  Map<String, dynamic> toJson({bool includeThumbnails = true}) => {
         "version": version,
         "lastUpdated": lastUpdated.toIso8601String(),
         "channelId": channelId,
@@ -46,9 +46,11 @@ class SecureVaultManifest {
               "isLinkActive": i.isLinkActive,
               "downloadCount": i.downloadCount,
               "parentFolderId": i.parentFolderId,
+              if (i.telegramName != null) "telegramName": i.telegramName,
+              if (i.modifiedAt != null) "modifiedAt": i.modifiedAt!.toUtc().toIso8601String(),
               "sha256Checksum": i.sha256Checksum,
               "previewText": i.previewText,
-              "thumbnailBase64": i.thumbnailBytes != null ? base64Encode(i.thumbnailBytes!) : null,
+              "thumbnailBase64": includeThumbnails && i.thumbnailBytes != null ? base64Encode(i.thumbnailBytes!) : null,
               "chunks": i.chunks?.map((c) => c.toJson()).toList(),
             }).toList(),
       };
@@ -80,6 +82,8 @@ class SecureVaultManifest {
         isLinkActive: map["isLinkActive"] as bool? ?? false,
         downloadCount: map["downloadCount"] as int? ?? 0,
         parentFolderId: map["parentFolderId"] as String?,
+        telegramName: map["telegramName"] as String?,
+        modifiedAt: DateTime.tryParse(map["modifiedAt"] as String? ?? ""),
         sha256Checksum: map["sha256Checksum"] as String?,
         previewText: map["previewText"] as String?,
         thumbnailBytes: thumbB64 != null ? base64Decode(thumbB64) : null,
@@ -96,8 +100,10 @@ class SecureVaultManifest {
   }
 
   /// Serializes the entire vault ledger into an encrypted binary envelope (.ubd)
+  /// for the cloud. Thumbnails stay on the device: for photos they are the full
+  /// image, which made the envelope too large to upload.
   Uint8List exportEncryptedManifest(enc.Key masterKey) {
-    final rawJson = jsonEncode(toJson());
+    final rawJson = jsonEncode(toJson(includeThumbnails: false));
     final rawBytes = Uint8List.fromList(utf8.encode(rawJson));
     return ZeroKnowledgeCrypto.sealEnvelope(payload: rawBytes, key: masterKey);
   }

@@ -36,6 +36,7 @@ class LoadBalancedTransferPool {
     final results = List<T?>.filled(chunks.length, null);
     int completedCount = 0;
     final List<Future<void>> runningFutures = [];
+    bool hasFailed = false;
 
     for (int i = 0; i < chunks.length; i++) {
       final chunkIndex = i;
@@ -43,6 +44,11 @@ class LoadBalancedTransferPool {
 
       // Wait until a slot in the worker pool opens up
       await _acquireWorkerSlot();
+      if (hasFailed) {
+        // The whole transfer fails anyway: report it now instead of trying every chunk
+        _releaseWorkerSlot();
+        break;
+      }
 
       final workerFuture = () async {
         final stopwatch = Stopwatch()..start();
@@ -61,6 +67,7 @@ class LoadBalancedTransferPool {
           } catch (e) {
             attempts++;
             if (attempts >= maxRetries) {
+              hasFailed = true;
               rethrow;
             }
             // Exponential backoff
@@ -77,7 +84,8 @@ class LoadBalancedTransferPool {
         _releaseWorkerSlot();
       });
 
-      runningFutures.add(workerFuture);
+      // Awaited below. Until then its error must not count as unhandled.
+      runningFutures.add(workerFuture..ignore());
     }
 
     // Wait for all chunk workers to finalize

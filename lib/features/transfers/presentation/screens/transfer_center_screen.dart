@@ -2,6 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../app/theme/app_colors.dart';
 import '../../../../core/utils/file_utils.dart';
+import '../../../auth/presentation/controllers/auth_controller.dart';
+import '../../../drive/presentation/controllers/drive_controller.dart';
+import '../../../drive/presentation/widgets/vault_passphrase_dialog.dart';
+import '../../data/active_upload_notifier.dart';
 import '../../data/transfer_manager.dart';
 import '../../domain/models/transfer_item.dart';
 
@@ -67,13 +71,62 @@ class TransferCenterScreen extends ConsumerWidget {
               separatorBuilder: (_, __) => const SizedBox(height: 12),
               itemBuilder: (context, index) {
                 final item = transfers[index];
-                return _buildTransferCard(item);
+                return _buildTransferCard(context, ref, item);
               },
             ),
     );
   }
 
-  Widget _buildTransferCard(TransferItem item) {
+  Future<void> _withPassphrase(
+    BuildContext context,
+    WidgetRef ref,
+    Future<void> Function(DriveController drive, String passphrase, String? phone) action,
+  ) async {
+    final drive = ref.read(driveControllerProvider.notifier);
+    final phone = ref.read(authControllerProvider).phoneNumber;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      String? passphrase = await drive.getSavedPassphrase(phone);
+      if (passphrase == null || passphrase.isEmpty) {
+        if (!context.mounted) return;
+        passphrase = await VaultPassphraseDialog.prompt(context, phone: phone);
+        if (passphrase == null || passphrase.isEmpty) return;
+        await drive.setVaultPassphrase(passphrase, phone);
+      }
+      await action(drive, passphrase, phone);
+    } catch (e) {
+      ref.read(activeUploadProvider.notifier).dismiss();
+      messenger.showSnackBar(SnackBar(content: Text("$e"), backgroundColor: AppColors.error));
+    }
+  }
+
+  Widget _buildResumeActions(BuildContext context, WidgetRef ref, String key) {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.end,
+      children: [
+        TextButton(
+          onPressed: () => _withPassphrase(
+            context,
+            ref,
+            (drive, pass, phone) => drive.discardUpload(key, masterPassword: pass, userPhone: phone),
+          ),
+          child: const Text("Discard", style: TextStyle(color: AppColors.textMuted)),
+        ),
+        const SizedBox(width: 4),
+        TextButton.icon(
+          onPressed: () => _withPassphrase(
+            context,
+            ref,
+            (drive, pass, phone) => drive.resumeUpload(key, masterPassword: pass, userPhone: phone),
+          ),
+          icon: const Icon(Icons.play_arrow_rounded, size: 18),
+          label: const Text("Resume"),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildTransferCard(BuildContext context, WidgetRef ref, TransferItem item) {
     final isUpload = item.type == TransferType.upload;
     final isDone = item.status == TransferStatus.completed;
     final isFailed = item.status == TransferStatus.failed;
@@ -141,6 +194,8 @@ class TransferCenterScreen extends ConsumerWidget {
                 const Icon(Icons.check_circle_rounded, color: AppColors.success, size: 24)
               else if (isFailed)
                 const Icon(Icons.error_outline_rounded, color: AppColors.error, size: 24)
+              else if (item.status == TransferStatus.paused)
+                const Icon(Icons.pause_circle_outline_rounded, color: AppColors.textMuted, size: 24)
               else
                 Text(
                   item.speed,
@@ -168,6 +223,7 @@ class TransferCenterScreen extends ConsumerWidget {
               ),
             ),
           ),
+          if (item.canResume) _buildResumeActions(context, ref, item.resumeKey!),
         ],
       ),
     );

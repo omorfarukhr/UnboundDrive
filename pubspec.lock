@@ -837,6 +837,14 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "1.4.1"
+  tdlib:
+    dependency: "direct main"
+    description:
+      name: tdlib
+      sha256: ac6ef27840b9d10c1e893314a65b07b7d5013416cee0aa4dd3b64dd44f450219
+      url: "https://pub.dev"
+    source: hosted
+    version: "1.8.56"
   term_glyph:
     dependency: transitive
     description:

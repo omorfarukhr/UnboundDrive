@@ -2,17 +2,26 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../app/theme/app_colors.dart';
+import '../../../../core/constants/network_config.dart';
+import '../../../../core/security/hardware_security_manager.dart';
+import '../../../../core/telegram/telegram_backend.dart';
 import '../../../../core/utils/file_download_helper.dart';
 import '../../../../core/utils/file_utils.dart';
+import '../../../../core/security/security_key.dart';
+import '../../../../core/telegram/bridge_session.dart';
 import '../../domain/models/drive_item.dart';
 import '../controllers/drive_controller.dart';
 import '../widgets/file_card.dart';
 import '../widgets/file_preview_dialog.dart';
 import '../widgets/storage_meter.dart';
+import '../widgets/organize_dialogs.dart';
+import '../widgets/relay_login_dialog.dart';
+import '../widgets/security_key_prompt.dart';
 import '../widgets/share_privacy_dialog.dart';
+import '../widgets/vault_passphrase_dialog.dart';
+import '../../../auth/domain/models/auth_state.dart';
 import '../../../auth/presentation/controllers/auth_controller.dart';
 import '../../../backup/presentation/screens/backup_settings_screen.dart';
-import '../../../auth/presentation/screens/login_screen.dart';
 import '../../../transfers/presentation/screens/transfer_center_screen.dart';
 import '../../../transfers/presentation/widgets/active_upload_hud.dart';
 import '../../../transfers/data/active_upload_notifier.dart';
@@ -31,18 +40,48 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
   String _searchQuery = "";
   String? _currentFolderId;
   String? _currentFolderName;
+  bool _isSyncing = false;
+  int _securityKeyChanges = 0;
+  String? _syncedPhone;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
       final auth = ref.read(authControllerProvider);
-      await ref.read(driveControllerProvider.notifier).loadAccountFiles(auth.phoneNumber);
+      if (auth.phoneNumber != null && auth.phoneNumber!.isNotEmpty) {
+        _triggerAccountSync(auth.phoneNumber!);
+      }
     });
+  }
+
+  Future<void> _triggerAccountSync(String phone) async {
+    if (_syncedPhone == phone) return;
+    _syncedPhone = phone;
+    if (mounted) setState(() => _isSyncing = true);
+    try {
+      await ref.read(driveControllerProvider.notifier).loadAccountFiles(phone);
+    } finally {
+      if (mounted) setState(() => _isSyncing = false);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<AuthState>(authControllerProvider, (previous, next) {
+      if (next.status == AuthStatus.loggedOut) {
+        // UnboundDriveApp swaps the root screen to LoginScreen
+        ref.read(driveControllerProvider.notifier).clearCache();
+        Navigator.of(context).popUntil((route) => route.isFirst);
+        return;
+      }
+      if (next.phoneNumber != null &&
+          next.phoneNumber!.isNotEmpty &&
+          next.phoneNumber != _syncedPhone) {
+        _triggerAccountSync(next.phoneNumber!);
+      }
+    });
+
     return Scaffold(
       appBar: AppBar(
         title: Row(
@@ -234,6 +273,35 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
             child: StorageMeter(totalBackedUp: totalBackedUpFormatted),
           ),
 
+        if (_isSyncing)
+          SliverToBoxAdapter(
+            child: Container(
+              margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: AppColors.primary.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: AppColors.primary.withValues(alpha: 0.3)),
+              ),
+              child: const Row(
+                children: [
+                  SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2, color: AppColors.accent),
+                  ),
+                  SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      "Syncing all files & folders from your Telegram account...",
+                      style: TextStyle(color: AppColors.textLight, fontSize: 12, fontWeight: FontWeight.w500),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+
         // Folder Navigation Breadcrumb Header
         if (_currentFolderId != null)
           SliverToBoxAdapter(
@@ -378,6 +446,9 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
                         },
                         onShareDirect: () => _showShareDialog(item),
                         onDownload: () => _handleFileDownload(item),
+                        onRename: () => _renameItem(item),
+                        onMove: () => _moveItem(item),
+                        onDelete: () => _confirmDeleteItem(item),
                       );
                     },
                     childCount: filteredItems.length,
@@ -406,6 +477,9 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
                   },
                   onShareDirect: () => _showShareDialog(item),
                   onDownload: () => _handleFileDownload(item),
+                  onRename: () => _renameItem(item),
+                  onMove: () => _moveItem(item),
+                  onDelete: () => _confirmDeleteItem(item),
                 );
               },
               childCount: filteredItems.length,
@@ -418,6 +492,117 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
   );
 }
 
+  Future<String?> _ensureVaultPassphrase(BuildContext context, {bool isSetup = false, String? customSubtitle}) async {
+    final auth = ref.read(authControllerProvider);
+    final driveCtrl = ref.read(driveControllerProvider.notifier);
+    if (!isSetup) {
+      final existing = await driveCtrl.getSavedPassphrase(auth.phoneNumber);
+      if (existing != null && existing.isNotEmpty) return existing;
+    }
+    if (!context.mounted) return null;
+    final hasAnyFiles = ref.read(driveControllerProvider).isNotEmpty;
+    final entered = await VaultPassphraseDialog.prompt(
+      context,
+      phone: auth.phoneNumber,
+      isSetup: isSetup || !hasAnyFiles,
+      subtitle: customSubtitle,
+    );
+    if (entered != null && entered.isNotEmpty) {
+      await driveCtrl.setVaultPassphrase(entered, auth.phoneNumber);
+      if (isSetup && await HardwareSecurityManager.isLockedWithSecurityKey(auth.phoneNumber)) {
+        // The security key still holds the previous passphrase
+        await HardwareSecurityManager.removeSecurityKeyLock(auth.phoneNumber, entered);
+        if (mounted) {
+          setState(() => _securityKeyChanges++);
+          ScaffoldMessenger.of(this.context).showSnackBar(const SnackBar(
+            content: Text("Passphrase changed. Turn 'Unlock with YubiKey' on again to use it with your key."),
+          ));
+        }
+      }
+      if (hasAnyFiles) {
+        await driveCtrl.restoreCloudManifest(entered, auth.phoneNumber);
+      }
+    }
+    return entered;
+  }
+
+  Future<void> _renameItem(DriveItem item) async {
+    final newName = await RenameDialog.show(context, item);
+    if (newName == null || newName == item.name) return;
+    await _organize(() => ref.read(driveControllerProvider.notifier).renameItem(item.id, newName));
+  }
+
+  Future<void> _moveItem(DriveItem item) async {
+    final drive = ref.read(driveControllerProvider.notifier);
+    final target = await MoveDialog.show(context, item, drive.moveTargets(item.id));
+    if (target == null) return;
+    await _organize(() => drive.moveItem(item.id, target.folderId));
+  }
+
+  Future<void> _organize(Future<void> Function() change) async {
+    try {
+      await change();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text("$e")));
+    }
+  }
+
+  /// Runs [action], and once more after logging in if the Share Relay asks for it.
+  Future<T> _withRelayLogin<T>(String? phone, Future<T> Function() action) async {
+    try {
+      return await action();
+    } on BridgeLoginRequired {
+      if (phone == null || !mounted || !await RelayLoginDialog.show(context, phone)) rethrow;
+      return await action();
+    }
+  }
+
+  void _confirmDeleteItem(DriveItem item) {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: AppColors.darkCard,
+        title: Text(
+          item.isFolder ? "Delete Folder?" : "Delete File?",
+          style: const TextStyle(color: AppColors.textLight, fontWeight: FontWeight.bold),
+        ),
+        content: Text(
+          item.isFolder
+              ? "Delete '${item.name}' and all files inside it from your Telegram Cloud Vault?"
+              : "Permanently delete '${item.name}' from your Telegram Cloud Vault (and revoke any active share link)?",
+          style: const TextStyle(color: AppColors.textMuted),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text("Cancel", style: TextStyle(color: AppColors.textMuted)),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent, foregroundColor: Colors.white),
+            onPressed: () async {
+              Navigator.pop(ctx);
+              final phone = ref.read(authControllerProvider).phoneNumber;
+              String message = "Deleted ${item.name} from Telegram Cloud";
+              try {
+                await _withRelayLogin(
+                  phone,
+                  () => ref.read(driveControllerProvider.notifier).deleteItem(item.id, userPhone: phone),
+                );
+              } catch (e) {
+                message = "Could not delete ${item.name}: $e";
+              }
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+              }
+            },
+            child: const Text("Delete"),
+          ),
+        ],
+      ),
+    );
+  }
+
   void _showFilePreview(DriveItem item) {
     showDialog(
       context: context,
@@ -425,43 +610,46 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
         return FilePreviewDialog(
           item: item,
           onShare: () => _showShareDialog(item),
-          onDelete: () {
-            ref.read(driveControllerProvider.notifier).deleteItem(item.id);
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text("${item.name} deleted")),
-            );
-          },
+          onDelete: () => _confirmDeleteItem(item),
         );
       },
     );
   }
 
   Future<void> _handleFileDownload(DriveItem item) async {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Row(
-          children: [
-            const SizedBox(
-              width: 16,
-              height: 16,
-              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
-            ),
-            const SizedBox(width: 12),
-            Text("Saving ${item.name} to downloads..."),
-          ],
-        ),
-        backgroundColor: AppColors.primary,
-        duration: const Duration(seconds: 4),
-      ),
-    );
+    final auth = ref.read(authControllerProvider);
+    final driveCtrl = ref.read(driveControllerProvider.notifier);
 
     Uint8List? bytes = item.rawBytes;
     if (bytes == null || bytes.isEmpty) {
+      final pass = await _ensureVaultPassphrase(
+        context,
+        customSubtitle: "Enter your Vault Passphrase to decrypt & download ${item.name}.",
+      );
+      if (pass == null || pass.isEmpty || !mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Row(
+            children: [
+              const SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+              ),
+              const SizedBox(width: 12),
+              Text("Downloading & decrypting ${item.name}..."),
+            ],
+          ),
+          backgroundColor: AppColors.primary,
+          duration: const Duration(seconds: 4),
+        ),
+      );
+
       try {
-        final auth = ref.read(authControllerProvider);
-        bytes = await ref.read(driveControllerProvider.notifier).downloadItem(
+        bytes = await driveCtrl.downloadItem(
           item,
-          masterPassword: "user_vault_secure_pwd",
+          masterPassword: pass,
           userPhone: auth.phoneNumber,
         );
       } catch (e) {
@@ -657,11 +845,136 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
         const SizedBox(height: 20),
         const Text("SECURITY & ARCHITECTURE", style: TextStyle(color: AppColors.textMuted, fontSize: 12, fontWeight: FontWeight.bold)),
         const SizedBox(height: 10),
+        Container(
+          margin: const EdgeInsets.only(bottom: 10),
+          decoration: BoxDecoration(
+            color: AppColors.darkCard,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: AppColors.darkBorder),
+          ),
+          child: ListTile(
+            leading: const Icon(Icons.vpn_key_rounded, color: AppColors.accent),
+            title: const Text("Vault Passphrase", style: TextStyle(color: AppColors.textLight, fontWeight: FontWeight.w600, fontSize: 14)),
+            subtitle: const Text("Update or unlock your Zero-Knowledge decryption key", style: TextStyle(color: AppColors.textMuted, fontSize: 12)),
+            trailing: TextButton(
+              onPressed: () async {
+                final newPass = await _ensureVaultPassphrase(
+                  context,
+                  isSetup: true,
+                  customSubtitle: "Set or update the Vault Passphrase used for encrypting & decrypting your files.",
+                );
+                if (newPass != null && mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text("✓ Vault Passphrase updated"), backgroundColor: AppColors.success),
+                  );
+                }
+              },
+              child: const Text("Update"),
+            ),
+            onLongPress: () async {
+              await HardwareSecurityManager.clearVaultPassphrase(auth.phoneNumber);
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text("Vault Passphrase cleared from this device.")),
+                );
+              }
+            },
+          ),
+        ),
+        Container(
+          margin: const EdgeInsets.only(bottom: 10),
+          decoration: BoxDecoration(
+            color: AppColors.darkCard,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: AppColors.darkBorder),
+          ),
+          child: ListTile(
+            leading: Icon(
+              getTelegramBackend().isNativeTdlib ? Icons.cell_tower_rounded : Icons.lan_rounded,
+              color: AppColors.success,
+            ),
+            title: Text(
+              getTelegramBackend().isNativeTdlib
+                  ? "Direct Native TDLib (Universal Network)"
+                  : "HTTP Bridge Transport",
+              style: const TextStyle(color: AppColors.textLight, fontWeight: FontWeight.w600, fontSize: 14),
+            ),
+            subtitle: Text(
+              getTelegramBackend().isNativeTdlib
+                  ? "Phone connects directly to Telegram DC over mobile data or any Wi-Fi"
+                  : "Connected via ${NetworkConfig.relayOrigin}",
+              style: const TextStyle(color: AppColors.textMuted, fontSize: 12),
+            ),
+          ),
+        ),
+        Container(
+          margin: const EdgeInsets.only(bottom: 10),
+          decoration: BoxDecoration(
+            color: AppColors.darkCard,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: AppColors.darkBorder),
+          ),
+          child: ListTile(
+            leading: const Icon(Icons.public_rounded, color: AppColors.primaryLight),
+            title: const Text("Public Share Relay URL", style: TextStyle(color: AppColors.textLight, fontWeight: FontWeight.w600, fontSize: 14)),
+            subtitle: Text(NetworkConfig.relayOrigin, style: const TextStyle(color: AppColors.textMuted, fontSize: 12)),
+            trailing: TextButton(
+              onPressed: () => _showRelayUrlDialog(context),
+              child: const Text("Edit"),
+            ),
+          ),
+        ),
+        if (SecurityKey.isSupported) SecurityKeyTile(key: ValueKey(_securityKeyChanges), phone: auth.phoneNumber),
         _buildSettingTile(Icons.security_rounded, "Zero-Central-Database Engine", "No server honeypots or leak vulnerabilities", AppColors.success),
         _buildSettingTile(Icons.memory_rounded, "Argon2id Memory-Hard KDF", "RFC 9106 GPU-resistant derivation", Colors.amber),
         _buildSettingTile(Icons.fingerprint_rounded, "Hardware Keystore / Secure Enclave", "Android Knox / Titan M hardware bound", Colors.cyan),
         _buildSettingTile(Icons.speed_rounded, "MTProto Load-Balanced Pool", "Adaptive 2-8 parallel worker streams", AppColors.primaryLight),
       ],
+    );
+  }
+
+  void _showRelayUrlDialog(BuildContext context) {
+    final ctrl = TextEditingController(text: NetworkConfig.relayOrigin);
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: AppColors.darkCard,
+        title: const Text("Public Share Relay URL", style: TextStyle(color: AppColors.textLight, fontWeight: FontWeight.bold)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              "Set your open-source Share Relay URL (e.g. https://your-relay.onrender.com) so Public Share Links work from anywhere even when your phone is offline.",
+              style: TextStyle(color: AppColors.textMuted, fontSize: 12),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: ctrl,
+              style: const TextStyle(color: AppColors.textLight, fontSize: 13),
+              decoration: const InputDecoration(hintText: "http://192.168.10.42:8086"),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              await NetworkConfig.setCustomRelayOrigin(null);
+              if (ctx.mounted) Navigator.pop(ctx);
+              if (mounted) setState(() {});
+            },
+            child: const Text("Reset", style: TextStyle(color: AppColors.textMuted)),
+          ),
+          ElevatedButton(
+            onPressed: () async {
+              await NetworkConfig.setCustomRelayOrigin(ctrl.text);
+              if (ctx.mounted) Navigator.pop(ctx);
+              if (mounted) setState(() {});
+            },
+            child: const Text("Save"),
+          ),
+        ],
+      ),
     );
   }
 
@@ -691,13 +1004,6 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
             onPressed: () async {
               Navigator.pop(ctx);
               await ref.read(authControllerProvider.notifier).logout();
-              await ref.read(driveControllerProvider.notifier).clearCache();
-              if (mounted) {
-                Navigator.of(context).pushAndRemoveUntil(
-                  MaterialPageRoute(builder: (_) => const LoginScreen()),
-                  (route) => false,
-                );
-              }
             },
             child: const Text("Log Out"),
           ),
@@ -722,20 +1028,38 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
     );
   }
 
-  void _showShareDialog(DriveItem item) {
+  Future<void> _showShareDialog(DriveItem item) async {
+    final pass = await _ensureVaultPassphrase(
+      context,
+      customSubtitle: "Enter your Vault Passphrase to unlock & create a Zero-Knowledge share link for ${item.name}.",
+    );
+    if (pass == null || pass.isEmpty || !mounted) return;
+
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (context) {
+      builder: (sheetCtx) {
         return SharePrivacyDialog(
           item: item,
-          onPrivacyChanged: (privacy) {
-            ref.read(driveControllerProvider.notifier).setPrivacy(item.id, privacy);
-            final message = privacy == FilePrivacy.publicWithLink
-                ? "File is now Public with link."
-                : "File is now Private. Public links revoked.";
-            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+          onPrivacyChanged: (privacy) async {
+            final auth = ref.read(authControllerProvider);
+            final updated = await _withRelayLogin(
+              auth.phoneNumber,
+              () => ref.read(driveControllerProvider.notifier).setPrivacy(
+                    item.id,
+                    privacy,
+                    masterPassword: pass,
+                    userPhone: auth.phoneNumber,
+                  ),
+            );
+            if (mounted) {
+              final message = privacy == FilePrivacy.publicWithLink
+                  ? "✓ Zero-Knowledge Public Link ready!"
+                  : "Public link revoked & purged from Telegram.";
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+            }
+            return updated;
           },
         );
       },
@@ -747,7 +1071,7 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
       context: context,
       backgroundColor: AppColors.darkCard,
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
-      builder: (context) {
+      builder: (sheetCtx) {
         return SafeArea(
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
@@ -763,11 +1087,16 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
                   title: const Text("Upload Files", style: TextStyle(color: AppColors.textLight)),
                   subtitle: const Text("Documents, ZIP, Audio, or Any File from PC/Phone", style: TextStyle(color: AppColors.textMuted)),
                   onTap: () async {
-                    Navigator.pop(context);
+                    Navigator.pop(sheetCtx);
+                    final pass = await _ensureVaultPassphrase(
+                      context,
+                      customSubtitle: "Set or enter your Vault Passphrase to encrypt your uploaded files.",
+                    );
+                    if (pass == null || pass.isEmpty) return;
                     final auth = ref.read(authControllerProvider);
                     try {
                       await ref.read(driveControllerProvider.notifier).pickAndUploadFiles(
-                        masterPassword: "user_vault_secure_pwd",
+                        masterPassword: pass,
                         userPhone: auth.phoneNumber,
                         targetFolderId: _currentFolderId,
                       );
@@ -781,11 +1110,16 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
                   title: const Text("Upload Photos & Videos", style: TextStyle(color: AppColors.textLight)),
                   subtitle: const Text("Original quality, uncompressed", style: TextStyle(color: AppColors.textMuted)),
                   onTap: () async {
-                    Navigator.pop(context);
+                    Navigator.pop(sheetCtx);
+                    final pass = await _ensureVaultPassphrase(
+                      context,
+                      customSubtitle: "Set or enter your Vault Passphrase to encrypt your photos & videos.",
+                    );
+                    if (pass == null || pass.isEmpty) return;
                     final auth = ref.read(authControllerProvider);
                     try {
                       await ref.read(driveControllerProvider.notifier).pickAndUploadMedia(
-                        masterPassword: "user_vault_secure_pwd",
+                        masterPassword: pass,
                         userPhone: auth.phoneNumber,
                         targetFolderId: _currentFolderId,
                       );

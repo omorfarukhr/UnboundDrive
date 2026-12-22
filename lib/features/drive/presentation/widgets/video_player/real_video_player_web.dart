@@ -3,8 +3,6 @@ import 'dart:ui_web' as ui_web;
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 
-final Set<String> _registeredPlayerViews = {};
-
 Widget buildPlatformVideoPlayer({
   required String videoId,
   Uint8List? videoBytes,

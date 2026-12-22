@@ -27,6 +27,13 @@ class DriveItem {
   final String? sha256Checksum;
   final Uint8List? thumbnailBytes;
 
+  /// The name in the Telegram messages, set once the user renames the file.
+  /// Renaming only changes the encrypted file list, never the messages.
+  final String? telegramName;
+
+  /// Last rename, move or share change. Decides which device's version wins.
+  final DateTime? modifiedAt;
+
   const DriveItem({
     required this.id,
     required this.name,
@@ -47,7 +54,15 @@ class DriveItem {
     this.parentFolderId,
     this.sha256Checksum,
     this.thumbnailBytes,
+    this.telegramName,
+    this.modifiedAt,
   });
+
+  /// Name to look for in Telegram, which may differ from what the user sees.
+  String get storedName => telegramName ?? name;
+
+  bool isNewerThan(DriveItem other) =>
+      modifiedAt != null && (other.modifiedAt == null || modifiedAt!.isAfter(other.modifiedAt!));
 
   bool get isPublic => privacy == FilePrivacy.publicWithLink && isLinkActive;
 
@@ -71,6 +86,8 @@ class DriveItem {
     String? parentFolderId,
     String? sha256Checksum,
     Uint8List? thumbnailBytes,
+    String? telegramName,
+    DateTime? modifiedAt,
   }) {
     return DriveItem(
       id: id ?? this.id,
@@ -92,6 +109,52 @@ class DriveItem {
       parentFolderId: parentFolderId ?? this.parentFolderId,
       sha256Checksum: sha256Checksum ?? this.sha256Checksum,
       thumbnailBytes: thumbnailBytes ?? this.thumbnailBytes,
+      telegramName: telegramName ?? this.telegramName,
+      modifiedAt: modifiedAt ?? this.modifiedAt,
     );
   }
+
+  /// Takes over what the user chose for [other]: its name and its folder.
+  /// Unlike [copyWith] this can also move an item back to the top level.
+  DriveItem withPlaceOf(DriveItem other) => DriveItem(
+        id: id,
+        name: other.name,
+        size: size,
+        extension: other.extension,
+        uploadDate: uploadDate,
+        isFolder: isFolder,
+        isEncrypted: isEncrypted,
+        telegramMessageId: telegramMessageId,
+        directShareUrl: directShareUrl,
+        localCachedPath: localCachedPath,
+        privacy: privacy,
+        isLinkActive: isLinkActive,
+        downloadCount: downloadCount,
+        chunks: chunks,
+        rawBytes: rawBytes,
+        previewText: previewText,
+        parentFolderId: other.parentFolderId,
+        sha256Checksum: sha256Checksum,
+        thumbnailBytes: thumbnailBytes,
+        telegramName: other.telegramName ?? (other.name == storedName ? null : storedName),
+        modifiedAt: other.modifiedAt,
+      );
+
+  DriveItem renamed(String newName, DateTime now) => copyWith(
+        name: newName,
+        extension: isFolder || !newName.contains('.') ? '' : newName.split('.').last,
+        telegramName: isFolder ? null : storedName,
+        modifiedAt: now,
+      );
+
+  DriveItem movedTo(String? folderId, DateTime now) => withPlaceOf(DriveItem(
+        id: id,
+        name: name,
+        size: size,
+        extension: extension,
+        uploadDate: uploadDate,
+        telegramName: telegramName,
+        parentFolderId: folderId,
+        modifiedAt: now,
+      ));
 }

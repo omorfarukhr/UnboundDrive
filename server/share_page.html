@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>UnboundDrive — Zero-Knowledge File Share</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --card: #131926;
+      --border: #232c3f;
+      --primary: #6366f1;
+      --accent: #22d3ee;
+      --success: #10b981;
+      --error: #ef4444;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top, #171e30 0%, var(--bg) 65%);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .card {
+      width: 100%;
+      max-width: 500px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 24px;
+      padding: 28px;
+      box-shadow: 0 24px 60px rgba(0,0,0,0.45);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 22px;
+    }
+    .badge {
+      background: linear-gradient(135deg, var(--primary), var(--accent));
+      color: #fff;
+      font-weight: 700;
+      font-size: 13px;
+      padding: 6px 12px;
+      border-radius: 999px;
+    }
+    .zk-pill {
+      margin-left: auto;
+      font-size: 11px;
+      color: var(--success);
+      background: rgba(16, 185, 129, 0.12);
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-weight: 600;
+    }
+    .file-box {
+      background: rgba(255,255,255,0.03);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px;
+      margin-bottom: 18px;
+    }
+    .file-name {
+      font-size: 18px;
+      font-weight: 700;
+      word-break: break-word;
+      margin: 0 0 6px 0;
+    }
+    .file-meta {
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .btn {
+      width: 100%;
+      padding: 14px 18px;
+      border: none;
+      border-radius: 14px;
+      background: linear-gradient(135deg, var(--primary), #4f46e5);
+      color: #fff;
+      font-size: 15px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: opacity 0.2s;
+    }
+    .btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    .progress-wrap {
+      display: none;
+      margin-top: 16px;
+    }
+    .bar-bg {
+      width: 100%;
+      height: 8px;
+      background: #1e293b;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--primary), var(--accent));
+      transition: width 0.2s;
+    }
+    .status {
+      margin-top: 10px;
+      font-size: 13px;
+      color: var(--muted);
+      text-align: center;
+    }
+    .status.error { color: var(--error); }
+    .status.success { color: var(--success); }
+    .preview {
+      margin-top: 18px;
+      display: none;
+      border-radius: 14px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      background: #000;
+    }
+    .preview video, .preview img {
+      width: 100%;
+      max-height: 320px;
+      display: block;
+      object-fit: contain;
+    }
+    .note {
+      margin-top: 18px;
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.5;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="brand">
+      <div class="badge">UnboundDrive</div>
+      <div class="zk-pill">Zero-Knowledge AES-256</div>
+    </div>
+
+    <div class="file-box">
+      <h1 id="fileName" class="file-name">Loading shared file...</h1>
+      <div id="fileMeta" class="file-meta">Checking Telegram Cloud availability...</div>
+    </div>
+
+    <button id="downloadBtn" class="btn" disabled>Decrypt &amp; Download</button>
+
+    <div id="progressWrap" class="progress-wrap">
+      <div class="bar-bg"><div id="barFill" class="bar-fill"></div></div>
+    </div>
+    <div id="status" class="status"></div>
+    <div id="preview" class="preview"></div>
+
+    <div class="note">
+      End-to-end encrypted in your browser. The decryption key stays in the URL
+      <code>#k=...</code> fragment and is never transmitted to the server.
+    </div>
+  </div>
+
+  <script>
+    // -------- Minimal Pure-JS SHA-256 + HMAC-SHA256 + AES-256-CBC (for LAN HTTP contexts without SubtleCrypto) --------
+    const K256 = new Uint32Array([
+      0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+      0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+      0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+      0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+      0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+      0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+      0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+      0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+    ]);
+    function sha256Bytes(data) {
+      const len = data.length;
+      const bitLenHi = Math.floor((len * 8) / 0x100000000);
+      const bitLenLo = (len * 8) >>> 0;
+      const padLen = ((len + 9 + 63) >> 6) << 6;
+      const padded = new Uint8Array(padLen);
+      padded.set(data);
+      padded[len] = 0x80;
+      const dv = new DataView(padded.buffer);
+      dv.setUint32(padLen - 8, bitLenHi, false);
+      dv.setUint32(padLen - 4, bitLenLo, false);
+
+      let h0=0x6a09e667,h1=0xbb67ae85,h2=0x3c6ef372,h3=0xa54ff53a,h4=0x510e527f,h5=0x9b05688c,h6=0x1f83d9ab,h7=0x5be0cd19;
+      const w = new Uint32Array(64);
+      for (let off = 0; off < padLen; off += 64) {
+        for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+        for (let i = 16; i < 64; i++) {
+          const s0 = ((w[i-15]>>>7)|(w[i-15]<<25)) ^ ((w[i-15]>>>18)|(w[i-15]<<14)) ^ (w[i-15]>>>3);
+          const s1 = ((w[i-2]>>>17)|(w[i-2]<<15)) ^ ((w[i-2]>>>19)|(w[i-2]<<13)) ^ (w[i-2]>>>10);
+          w[i] = (w[i-16] + s0 + w[i-7] + s1) >>> 0;
+        }
+        let a=h0,b=h1,c=h2,d=h3,e=h4,f=h5,g=h6,h=h7;
+        for (let i = 0; i < 64; i++) {
+          const S1 = ((e>>>6)|(e<<26)) ^ ((e>>>11)|(e<<21)) ^ ((e>>>25)|(e<<7));
+          const ch = (e & f) ^ ((~e) & g);
+          const t1 = (h + S1 + ch + K256[i] + w[i]) >>> 0;
+          const S0 = ((a>>>2)|(a<<30)) ^ ((a>>>13)|(a<<19)) ^ ((a>>>22)|(a<<10));
+          const maj = (a & b) ^ (a & c) ^ (b & c);
+          const t2 = (S0 + maj) >>> 0;
+          h=g; g=f; f=e; e=(d+t1)>>>0; d=c; c=b; b=a; a=(t1+t2)>>>0;
+        }
+        h0=(h0+a)>>>0; h1=(h1+b)>>>0; h2=(h2+c)>>>0; h3=(h3+d)>>>0;
+        h4=(h4+e)>>>0; h5=(h5+f)>>>0; h6=(h6+g)>>>0; h7=(h7+h)>>>0;
+      }
+      const out = new Uint8Array(32);
+      const odv = new DataView(out.buffer);
+      [h0,h1,h2,h3,h4,h5,h6,h7].forEach((v, idx) => odv.setUint32(idx * 4, v, false));
+      return out;
+    }
+    function hmacSha256Pure(key, msg) {
+      let k = key.length > 64 ? sha256Bytes(key) : key;
+      const ipad = new Uint8Array(64 + msg.length);
+      const opad = new Uint8Array(64 + 32);
+      for (let i = 0; i < 64; i++) {
+        const kb = i < k.length ? k[i] : 0;
+        ipad[i] = kb ^ 0x36;
+        opad[i] = kb ^ 0x5c;
+      }
+      ipad.set(msg, 64);
+      opad.set(sha256Bytes(ipad), 64);
+      return sha256Bytes(opad);
+    }
+
+    // AES-256-CBC Decryption (Pure JS)
+    const SBOX = new Uint8Array(256);
+    const INV_SBOX = new Uint8Array(256);
+    const RCON = [0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x1b,0x36];
+    (function initAesTables() {
+      const rotl = (x, n) => ((x << n) | (x >>> (8 - n))) & 0xff;
+      let p = 1, q = 1;
+      do {
+        p = p ^ (p << 1) ^ (p & 0x80 ? 0x1b : 0);
+        p &= 0xff;
+        q ^= q << 1; q ^= q << 2; q ^= q << 4;
+        q ^= (q & 0x80 ? 0x09 : 0); q &= 0xff;
+        const xformed = q ^ rotl(q, 1) ^ rotl(q, 2) ^ rotl(q, 3) ^ rotl(q, 4);
+        SBOX[p] = xformed ^ 0x63;
+      } while (p !== 1);
+      SBOX[0] = 0x63;
+      for (let i = 0; i < 256; i++) INV_SBOX[SBOX[i]] = i;
+    })();
+
+    function gmul(a, b) {
+      let p = 0;
+      for (let i = 0; i < 8; i++) {
+        if (b & 1) p ^= a;
+        const hi = a & 0x80;
+        a = (a << 1) & 0xff;
+        if (hi) a ^= 0x1b;
+        b >>= 1;
+      }
+      return p;
+    }
+
+    function aes256ExpandKey(key) {
+      const w = new Uint8Array(240);
+      w.set(key);
+      let bytes = 32, rconIdx = 0;
+      const tmp = new Uint8Array(4);
+      while (bytes < 240) {
+        tmp.set(w.subarray(bytes - 4, bytes));
+        if (bytes % 32 === 0) {
+          const t = tmp[0];
+          tmp[0] = SBOX[tmp[1]] ^ RCON[rconIdx++];
+          tmp[1] = SBOX[tmp[2]];
+          tmp[2] = SBOX[tmp[3]];
+          tmp[3] = SBOX[t];
+        } else if (bytes % 32 === 16) {
+          for (let j = 0; j < 4; j++) tmp[j] = SBOX[tmp[j]];
+        }
+        for (let j = 0; j < 4; j++) {
+          w[bytes] = w[bytes - 32] ^ tmp[j];
+          bytes++;
+        }
+      }
+      return w;
+    }
+
+    function aes256DecryptBlock(block, rk) {
+      const s = new Uint8Array(block);
+      const addRoundKey = (r) => {
+        const off = r * 16;
+        for (let i = 0; i < 16; i++) s[i] ^= rk[off + i];
+      };
+      addRoundKey(14);
+      for (let r = 13; r >= 0; r--) {
+        // InvShiftRows
+        let t = s[13]; s[13]=s[9]; s[9]=s[5]; s[5]=s[1]; s[1]=t;
+        t = s[2]; s[2]=s[10]; s[10]=t; t=s[6]; s[6]=s[14]; s[14]=t;
+        t = s[3]; s[3]=s[7]; s[7]=s[11]; s[11]=s[15]; s[15]=t;
+        // InvSubBytes
+        for (let i = 0; i < 16; i++) s[i] = INV_SBOX[s[i]];
+        addRoundKey(r);
+        if (r > 0) {
+          // InvMixColumns
+          for (let c = 0; c < 4; c++) {
+            const i = c * 4;
+            const a0=s[i], a1=s[i+1], a2=s[i+2], a3=s[i+3];
+            s[i]   = gmul(a0,14) ^ gmul(a1,11) ^ gmul(a2,13) ^ gmul(a3,9);
+            s[i+1] = gmul(a0,9)  ^ gmul(a1,14) ^ gmul(a2,11) ^ gmul(a3,13);
+            s[i+2] = gmul(a0,13) ^ gmul(a1,9)  ^ gmul(a2,14) ^ gmul(a3,11);
+            s[i+3] = gmul(a0,11) ^ gmul(a1,13) ^ gmul(a2,9)  ^ gmul(a3,14);
+          }
+        }
+      }
+      return s;
+    }
+
+    function aes256CbcDecryptPure(cipher, key, iv) {
+      if (cipher.length === 0 || cipher.length % 16 !== 0) {
+        throw new Error("Invalid ciphertext block size.");
+      }
+      const rk = aes256ExpandKey(key);
+      const out = new Uint8Array(cipher.length);
+      let prev = iv;
+      for (let off = 0; off < cipher.length; off += 16) {
+        const blk = cipher.subarray(off, off + 16);
+        const dec = aes256DecryptBlock(blk, rk);
+        for (let i = 0; i < 16; i++) out[off + i] = dec[i] ^ prev[i];
+        prev = blk;
+      }
+      const pad = out[out.length - 1];
+      if (pad < 1 || pad > 16) throw new Error("Invalid PKCS7 padding (wrong key).");
+      for (let i = out.length - pad; i < out.length; i++) {
+        if (out[i] !== pad) throw new Error("Invalid PKCS7 padding bytes.");
+      }
+      return out.subarray(0, out.length - pad);
+    }
+
+    // -------- Envelope Opening (SubtleCrypto when HTTPS/localhost, Pure JS on LAN HTTP) --------
+    async function openUbd1Envelope(envelopeBytes, keyBytes) {
+      if (envelopeBytes.length < 52) throw new Error("Corrupted envelope.");
+      const magic = String.fromCharCode(envelopeBytes[0], envelopeBytes[1], envelopeBytes[2], envelopeBytes[3]);
+      if (magic !== "UBD1") throw new Error("Unsupported envelope header.");
+
+      const iv = envelopeBytes.subarray(4, 20);
+      const sig = envelopeBytes.subarray(20, 52);
+      const cipher = envelopeBytes.subarray(52);
+
+      if (window.crypto && window.crypto.subtle) {
+        const hmacKey = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+        const signedInput = new Uint8Array(16 + cipher.length);
+        signedInput.set(iv, 0);
+        signedInput.set(cipher, 16);
+        const expected = new Uint8Array(await crypto.subtle.sign("HMAC", hmacKey, signedInput));
+        let diff = 0;
+        for (let i = 0; i < 32; i++) diff |= sig[i] ^ expected[i];
+        if (diff !== 0) throw new Error("HMAC integrity check failed! Wrong link key or tampered file.");
+
+        const aesKey = await crypto.subtle.importKey("raw", keyBytes, { name: "AES-CBC" }, false, ["decrypt"]);
+        const decBuf = await crypto.subtle.decrypt({ name: "AES-CBC", iv }, aesKey, cipher);
+        return new Uint8Array(decBuf);
+      } else {
+        const signedInput = new Uint8Array(16 + cipher.length);
+        signedInput.set(iv, 0);
+        signedInput.set(cipher, 16);
+        const expected = hmacSha256Pure(keyBytes, signedInput);
+        let diff = 0;
+        for (let i = 0; i < 32; i++) diff |= sig[i] ^ expected[i];
+        if (diff !== 0) throw new Error("HMAC integrity check failed! Wrong link key or tampered file.");
+
+        return aes256CbcDecryptPure(cipher, keyBytes, iv);
+      }
+    }
+
+    function parseKeyFromHash() {
+      const hash = window.location.hash || "";
+      const match = hash.match(/k=([A-Za-z0-9\-_]+)/);
+      if (!match) return null;
+      let b64 = match[1].replace(/-/g, "+").replace(/_/g, "/");
+      while (b64.length % 4 !== 0) b64 += "=";
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+
+    function formatBytes(bytes) {
+      if (!bytes) return "0 B";
+      const units = ["B", "KB", "MB", "GB"];
+      let idx = 0, val = bytes;
+      while (val >= 1024 && idx < units.length - 1) { val /= 1024; idx++; }
+      return val.toFixed(idx === 0 ? 0 : 2) + " " + units[idx];
+    }
+
+    const shareId = window.location.pathname.split("/").filter(Boolean).pop();
+    const keyBytes = parseKeyFromHash();
+    const fileNameEl = document.getElementById("fileName");
+    const fileMetaEl = document.getElementById("fileMeta");
+    const btn = document.getElementById("downloadBtn");
+    const statusEl = document.getElementById("status");
+    const progressWrap = document.getElementById("progressWrap");
+    const barFill = document.getElementById("barFill");
+    const previewEl = document.getElementById("preview");
+
+    let shareInfo = null;
+
+    async function init() {
+      if (!keyBytes || keyBytes.length !== 32) {
+        fileNameEl.textContent = "Missing Decryption Key";
+        fileMetaEl.textContent = "This link is incomplete (missing #k=... key fragment).";
+        statusEl.className = "status error";
+        statusEl.textContent = "Ask the sender for the complete share URL.";
+        return;
+      }
+
+      try {
+        const resp = await fetch(`/api/share/${shareId}/info`);
+        if (!resp.ok) {
+          const err = await resp.json().catch(() => ({}));
+          throw new Error(err.message || "Share link is expired or revoked.");
+        }
+        shareInfo = await resp.json();
+        fileNameEl.textContent = shareInfo.name;
+        fileMetaEl.textContent = `${formatBytes(shareInfo.size)} • ${shareInfo.total_chunks} encrypted Telegram chunk(s) • Available offline`;
+        btn.disabled = false;
+      } catch (e) {
+        fileNameEl.textContent = "Unavailable";
+        fileMetaEl.textContent = e.message;
+        statusEl.className = "status error";
+        statusEl.textContent = "This shared link may have been revoked by the owner.";
+      }
+    }
+
+    btn.addEventListener("click", async () => {
+      if (!shareInfo || !keyBytes) return;
+      btn.disabled = true;
+      progressWrap.style.display = "block";
+      statusEl.className = "status";
+      statusEl.textContent = "Downloading encrypted chunks from Telegram Cloud...";
+
+      try {
+        const plainParts = [];
+        for (let i = 0; i < shareInfo.total_chunks; i++) {
+          barFill.style.width = `${Math.round(((i + 0.3) / shareInfo.total_chunks) * 100)}%`;
+          statusEl.textContent = `Fetching chunk ${i + 1} of ${shareInfo.total_chunks}...`;
+          const resp = await fetch(`/api/share/${shareId}/chunk/${i}`);
+          if (!resp.ok) throw new Error(`Chunk ${i + 1} download failed (HTTP ${resp.status})`);
+          const encBytes = new Uint8Array(await resp.arrayBuffer());
+
+          statusEl.textContent = `Decrypting chunk ${i + 1} locally in browser...`;
+          const plain = await openUbd1Envelope(encBytes, keyBytes);
+          plainParts.push(plain);
+          barFill.style.width = `${Math.round(((i + 1) / shareInfo.total_chunks) * 100)}%`;
+        }
+
+        const blob = new Blob(plainParts);
+        const url = URL.createObjectURL(blob);
+
+        const ext = (shareInfo.extension || "").toLowerCase();
+        if (["mp4", "webm", "mov", "mkv"].includes(ext)) {
+          previewEl.style.display = "block";
+          previewEl.innerHTML = `<video controls playsinline src="${url}"></video>`;
+        } else if (["jpg", "jpeg", "png", "gif", "webp"].includes(ext)) {
+          previewEl.style.display = "block";
+          previewEl.innerHTML = `<img src="${url}" alt="${shareInfo.name}" />`;
+        }
+
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = shareInfo.name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+
+        statusEl.className = "status success";
+        statusEl.textContent = "✓ Verified HMAC-SHA256 & Decrypted! Download started.";
+        btn.textContent = "Download Again";
+        btn.disabled = false;
+      } catch (e) {
+        statusEl.className = "status error";
+        statusEl.textContent = `Failed: ${e.message}`;
+        btn.disabled = false;
+      }
+    });
+
+    init();
+  </script>
+</body>
+</html>

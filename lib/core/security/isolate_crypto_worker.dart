@@ -52,21 +52,21 @@ class _OpenParams {
 /// 3. Constant-time verification offloaded from the UI loop.
 class IsolateCryptoWorker {
   /// Offloads memory-hard Argon2id key derivation to a background isolate (or web-optimized routine)
+  /// Uses consistent parameters across Web & Native so files uploaded on one platform
+  /// decrypt identically on every other platform.
   static Future<Uint8List> deriveKeyArgon2id({
     required String passphrase,
     required Uint8List salt,
-    int memoryCostKb = 16 * 1024,
-    int timeCost = 3,
+    int memoryCostKb = 2048,
+    int timeCost = 2,
   }) async {
     // Flutter Web does not support dart:isolate (Isolate.run throws UnsupportedError).
     if (kIsWeb) {
-      final webMemoryKb = memoryCostKb > 512 ? 512 : memoryCostKb;
-      final webTimeCost = timeCost > 1 ? 1 : timeCost;
       return Argon2idEngine.deriveKey(
         passphrase: passphrase,
         salt: salt,
-        memoryCostKb: webMemoryKb,
-        timeCost: webTimeCost,
+        memoryCostKb: memoryCostKb,
+        timeCost: timeCost,
       );
     }
 

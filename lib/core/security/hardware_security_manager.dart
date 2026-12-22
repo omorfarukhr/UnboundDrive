@@ -1,5 +1,10 @@
+import 'dart:convert';
 import 'dart:typed_data';
+import 'package:crypto/crypto.dart';
+import 'package:encrypt/encrypt.dart' as enc;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'security_key.dart';
+import 'zero_knowledge_crypto.dart';
 
 /// HardwareSecurityManager
 /// ----------------------------------------------------
@@ -8,8 +13,8 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 ///
 /// Features:
 /// 1. Hardware-Isolated Cryptographic Key Storage.
-/// 2. Memory Zeroization: Overwrites master keys in RAM with zeroes upon cleanup.
-/// 3. Biometric / Hardware Key binding.
+/// 2. Deterministic Per-Account Salt Derivation (Cross-device compatibility).
+/// 3. Memory Zeroization: Overwrites master keys in RAM with zeroes upon cleanup.
 class HardwareSecurityManager {
   static const FlutterSecureStorage _storage = FlutterSecureStorage(
     aOptions: AndroidOptions(
@@ -25,14 +30,104 @@ class HardwareSecurityManager {
 
   static const String _keyMasterSalt = "ubd_hw_master_salt";
   static const String _keyMasterKeyCheck = "ubd_hw_key_verification";
+  static const String _keyVaultPassPrefix = "ubd_hw_vault_pass_";
+  static const String _keyLockedPassPrefix = "ubd_hw_locked_pass_";
 
-  /// Stores a high-entropy cryptographically secure salt in hardware storage
+  static String _normalizePhone(String? phone) {
+    if (phone == null || phone.isEmpty) return "guest";
+    return phone.replaceAll(RegExp(r'\D'), '');
+  }
+
+  /// Derives a deterministic 32-byte salt scoped to the user's phone number.
+  /// Because Argon2id salts are non-secret domain separators, deriving this
+  /// deterministically guarantees the same passphrase yields the exact same
+  /// AES-256 master key on Android, Web, and after re-installs.
+  static Uint8List getAccountSalt(String? phone) {
+    final normalized = _normalizePhone(phone);
+    final digest = sha256.convert(utf8.encode("unbounddrive_v2_salt:$normalized")).bytes;
+    return Uint8List.fromList(digest);
+  }
+
+  /// Stores the user's chosen Vault Passphrase in hardware-backed secure storage
+  /// for this specific account so they don't have to re-enter it on every file open.
+  /// Does nothing while a security key protects it, or the key would be pointless.
+  static Future<void> storeVaultPassphrase(String? phone, String passphrase) async {
+    if (await isLockedWithSecurityKey(phone)) return;
+    final key = "$_keyVaultPassPrefix${_normalizePhone(phone)}";
+    await _storage.write(key: key, value: passphrase);
+  }
+
+  /// Reads the stored Vault Passphrase for this account, if cached on this device.
+  static Future<String?> getVaultPassphrase(String? phone) async {
+    final key = "$_keyVaultPassPrefix${_normalizePhone(phone)}";
+    return await _storage.read(key: key);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Security key: the saved passphrase is encrypted with an answer only the
+  // YubiKey can give. The passphrase itself still opens the vault, so a lost key
+  // never means lost files.
+  // ---------------------------------------------------------------------------
+
+  static Future<bool> isLockedWithSecurityKey(String? phone) async =>
+      await _storage.read(key: "$_keyLockedPassPrefix${_normalizePhone(phone)}") != null;
+
+  static enc.Key _keyFromAnswer(Uint8List answer) => enc.Key(
+      Uint8List.fromList(sha256.convert([...utf8.encode("unbounddrive_security_key:"), ...answer]).bytes));
+
+  /// Returns false if the user cancelled.
+  static Future<bool> lockWithSecurityKey(String? phone, String passphrase) async {
+    final challenge = ZeroKnowledgeCrypto.generateSecureSalt(32);
+    final answer = await SecurityKey.respond(challenge);
+    if (answer == null) return false;
+    final envelope = ZeroKnowledgeCrypto.sealEnvelope(
+      payload: Uint8List.fromList(utf8.encode(passphrase)),
+      key: _keyFromAnswer(answer),
+    );
+    await _storage.write(
+      key: "$_keyLockedPassPrefix${_normalizePhone(phone)}",
+      value: jsonEncode({"challenge": base64Encode(challenge), "passphrase": base64Encode(envelope)}),
+    );
+    await clearVaultPassphrase(phone);
+    return true;
+  }
+
+  /// Returns null if the user cancelled.
+  static Future<String?> unlockWithSecurityKey(String? phone) async {
+    final stored = await _storage.read(key: "$_keyLockedPassPrefix${_normalizePhone(phone)}");
+    if (stored == null) return null;
+    final data = jsonDecode(stored) as Map<String, dynamic>;
+    final answer = await SecurityKey.respond(base64Decode(data["challenge"] as String));
+    if (answer == null) return null;
+    try {
+      return utf8.decode(ZeroKnowledgeCrypto.openEnvelope(
+        envelopeBytes: base64Decode(data["passphrase"] as String),
+        key: _keyFromAnswer(answer),
+      ));
+    } on SecurityException {
+      throw const SecurityKeyException("This is a different security key than the one used for locking.");
+    }
+  }
+
+  /// Goes back to keeping the passphrase in the phone's secure storage.
+  static Future<void> removeSecurityKeyLock(String? phone, String passphrase) async {
+    await _storage.delete(key: "$_keyLockedPassPrefix${_normalizePhone(phone)}");
+    await storeVaultPassphrase(phone, passphrase);
+  }
+
+  /// Clears cached Vault Passphrase for an account (e.g., on explicit security lock).
+  static Future<void> clearVaultPassphrase(String? phone) async {
+    final key = "$_keyVaultPassPrefix${_normalizePhone(phone)}";
+    await _storage.delete(key: key);
+  }
+
+  /// Stores a high-entropy cryptographically secure salt in hardware storage (legacy support)
   static Future<void> storeHardwareSalt(Uint8List salt) async {
     final hexString = salt.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
     await _storage.write(key: _keyMasterSalt, value: hexString);
   }
 
-  /// Retrieves the hardware salt or generates a new one if missing
+  /// Retrieves the legacy hardware salt if present
   static Future<String?> getHardwareSalt() async {
     return await _storage.read(key: _keyMasterSalt);
   }

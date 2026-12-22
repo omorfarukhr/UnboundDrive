@@ -4,7 +4,6 @@ import '../../../../app/theme/app_colors.dart';
 import '../../domain/models/auth_state.dart';
 import '../controllers/auth_controller.dart';
 import 'two_factor_screen.dart';
-import '../../../drive/presentation/screens/home_drive_screen.dart';
 
 class OtpScreen extends ConsumerStatefulWidget {
   final String phoneNumber;
@@ -25,8 +24,16 @@ class _OtpScreenState extends ConsumerState<OtpScreen> {
   }
 
   void _onCodeChanged(String value) {
-    if (value.trim().length == 5) {
-      ref.read(authControllerProvider.notifier).verifyCode(value.trim());
+    final trimmed = value.trim();
+    if (trimmed.length == 5 && !ref.read(authControllerProvider).isLoading) {
+      ref.read(authControllerProvider.notifier).verifyCode(trimmed);
+    }
+  }
+
+  void _onSubmitPressed() {
+    final trimmed = _codeController.text.trim();
+    if (trimmed.length >= 4 && !ref.read(authControllerProvider).isLoading) {
+      ref.read(authControllerProvider.notifier).verifyCode(trimmed);
     }
   }
 
@@ -44,11 +51,8 @@ class _OtpScreenState extends ConsumerState<OtpScreen> {
           ),
         );
       } else if (next.status == AuthStatus.authenticated) {
-        Navigator.pushAndRemoveUntil(
-          context,
-          MaterialPageRoute(builder: (_) => const HomeDriveScreen()),
-          (route) => false,
-        );
+        // UnboundDriveApp in main.dart swaps root home to HomeDriveScreen automatically
+        Navigator.of(context).popUntil((route) => route.isFirst);
       }
     });
 
@@ -129,9 +133,7 @@ class _OtpScreenState extends ConsumerState<OtpScreen> {
                 width: double.infinity,
                 height: 52,
                 child: ElevatedButton(
-                  onPressed: authState.isLoading
-                      ? null
-                      : () => _onCodeChanged(_codeController.text),
+                  onPressed: authState.isLoading ? null : _onSubmitPressed,
                   child: authState.isLoading
                       ? const SizedBox(
                           width: 24,

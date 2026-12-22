@@ -47,3 +47,9 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    // YubiKey over NFC and USB. Newer versions need compileSdk 37.
+    implementation("com.yubico.yubikit:android:3.1.0")
+    implementation("com.yubico.yubikit:yubiotp:3.1.0")
+}

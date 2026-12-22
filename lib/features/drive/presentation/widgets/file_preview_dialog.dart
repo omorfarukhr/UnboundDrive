@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -9,6 +8,7 @@ import '../../../../core/utils/file_utils.dart';
 import '../../../auth/presentation/controllers/auth_controller.dart';
 import '../../domain/models/drive_item.dart';
 import '../controllers/drive_controller.dart';
+import 'vault_passphrase_dialog.dart';
 import 'video_player/real_video_player.dart';
 
 class FilePreviewDialog extends ConsumerStatefulWidget {
@@ -44,7 +44,33 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
     }
   }
 
-  Future<void> _fetchFileContent() async {
+  Future<void> _fetchFileContent({bool forcePrompt = false}) async {
+    if (!mounted) return;
+    final driveCtrl = ref.read(driveControllerProvider.notifier);
+    final auth = ref.read(authControllerProvider);
+    driveCtrl.resetCircuitBreaker();
+
+    String? pass = forcePrompt ? null : await driveCtrl.getSavedPassphrase(auth.phoneNumber);
+    if (pass == null || pass.isEmpty) {
+      if (!mounted) return;
+      pass = await VaultPassphraseDialog.prompt(
+        context,
+        phone: auth.phoneNumber,
+        title: "Unlock Vault to Preview",
+        subtitle: "Enter your Vault Passphrase to decrypt ${widget.item.name}.",
+      );
+      if (pass == null || pass.isEmpty) {
+        if (mounted) {
+          setState(() {
+            _isLoadingContent = false;
+            _contentError = "Vault Passphrase required to decrypt this file.";
+          });
+        }
+        return;
+      }
+      await driveCtrl.setVaultPassphrase(pass, auth.phoneNumber);
+    }
+
     if (!mounted) return;
     setState(() {
       _isLoadingContent = true;
@@ -52,10 +78,9 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
     });
 
     try {
-      final auth = ref.read(authControllerProvider);
-      final bytes = await ref.read(driveControllerProvider.notifier).downloadItem(
+      final bytes = await driveCtrl.downloadItem(
         widget.item,
-        masterPassword: "user_vault_secure_pwd",
+        masterPassword: pass,
         userPhone: auth.phoneNumber,
       );
 
@@ -67,9 +92,17 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
       }
     } catch (e) {
       if (mounted) {
+        String msg = e.toString();
+        if (msg.contains("Decryption failed")) {
+          msg = "Wrong Vault Passphrase or encrypted on another key. Tap Retry to enter another passphrase.";
+        } else if (msg.contains("404") || msg.contains("not found")) {
+          msg = "This file was not found on Telegram Cloud (the upload may not have finished). Please re-upload this file.";
+        } else if (msg.contains("CircuitBreakerOpenException")) {
+          msg = "Network connection is recovering. Please tap Retry in a few seconds.";
+        }
         setState(() {
           _isLoadingContent = false;
-          _contentError = "Failed to load from Telegram: $e";
+          _contentError = msg;
         });
       }
     }
@@ -140,6 +173,15 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
                       ],
                     ),
                   ),
+                  if (widget.onDelete != null)
+                    IconButton(
+                      icon: const Icon(Icons.delete_outline_rounded, color: Colors.redAccent),
+                      tooltip: "Delete File",
+                      onPressed: () {
+                        Navigator.of(context).pop();
+                        widget.onDelete?.call();
+                      },
+                    ),
                   IconButton(
                     icon: const Icon(Icons.close_rounded, color: AppColors.textMuted),
                     onPressed: () => Navigator.of(context).pop(),
@@ -312,9 +354,15 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
               ),
               const SizedBox(height: 12),
               OutlinedButton.icon(
-                onPressed: _fetchFileContent,
+                onPressed: () => _fetchFileContent(
+                  forcePrompt: _contentError != null && _contentError!.contains("Passphrase"),
+                ),
                 icon: const Icon(Icons.refresh_rounded, size: 16),
-                label: const Text("Retry Download"),
+                label: Text(
+                  _contentError != null && _contentError!.contains("Passphrase")
+                      ? "Enter Passphrase"
+                      : "Retry Download",
+                ),
                 style: OutlinedButton.styleFrom(foregroundColor: AppColors.accent),
               ),
             ],
@@ -403,16 +451,10 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
         try {
           docText = utf8.decode(bytes);
         } catch (_) {
-          docText = widget.item.previewText ?? "[Binary Document: ${FileUtils.formatBytes(bytes.length)}]";
+          docText = widget.item.previewText ?? "[Binary Document: ${FileUtils.formatBytes(bytes.length)} — Tap Download to open locally]";
         }
       } else {
-        docText = widget.item.previewText ??
-            """# ${widget.item.name}
-Uploaded on: ${FileUtils.formatDate(widget.item.uploadDate)}
-Encryption: Zero-Knowledge AES-256 (EtM Authenticated)
-
-This document is encrypted client-side using RFC 9106 Argon2id memory-hard KDF.
-Status: Verified Authentic & Intact.""";
+        docText = widget.item.previewText ?? "[Document not loaded yet — tap Retry or Download]";
       }
 
       return Container(
@@ -505,33 +547,49 @@ Status: Verified Authentic & Intact.""";
 
   Future<void> _handleRealDownload(BuildContext context) async {
     final item = widget.item;
-    Navigator.of(context).pop();
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Row(
-          children: [
-            const SizedBox(
-              width: 16,
-              height: 16,
-              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
-            ),
-            const SizedBox(width: 12),
-            Text("Saving ${item.name} to downloads..."),
-          ],
-        ),
-        backgroundColor: AppColors.primary,
-        duration: const Duration(seconds: 4),
-      ),
-    );
+    final driveCtrl = ref.read(driveControllerProvider.notifier);
+    final auth = ref.read(authControllerProvider);
 
     Uint8List? bytes = _loadedBytes ?? item.rawBytes;
     if (bytes == null || bytes.isEmpty) {
+      String? pass = await driveCtrl.getSavedPassphrase(auth.phoneNumber);
+      if (pass == null || pass.isEmpty) {
+        if (!context.mounted) return;
+        pass = await VaultPassphraseDialog.prompt(
+          context,
+          phone: auth.phoneNumber,
+          title: "Unlock Vault to Download",
+          subtitle: "Enter your Vault Passphrase to decrypt ${item.name}.",
+        );
+        if (pass == null || pass.isEmpty) return;
+        await driveCtrl.setVaultPassphrase(pass, auth.phoneNumber);
+      }
+
+      if (!context.mounted) return;
+      Navigator.of(context).pop();
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Row(
+            children: [
+              const SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+              ),
+              const SizedBox(width: 12),
+              Text("Saving ${item.name} to downloads..."),
+            ],
+          ),
+          backgroundColor: AppColors.primary,
+          duration: const Duration(seconds: 4),
+        ),
+      );
+
       try {
-        final auth = ref.read(authControllerProvider);
-        bytes = await ref.read(driveControllerProvider.notifier).downloadItem(
+        bytes = await driveCtrl.downloadItem(
           item,
-          masterPassword: "user_vault_secure_pwd",
+          masterPassword: pass,
           userPhone: auth.phoneNumber,
         );
       } catch (e) {
@@ -542,6 +600,8 @@ Status: Verified Authentic & Intact.""";
         }
         return;
       }
+    } else {
+      Navigator.of(context).pop();
     }
 
     await FileDownloadHelper.downloadFile(

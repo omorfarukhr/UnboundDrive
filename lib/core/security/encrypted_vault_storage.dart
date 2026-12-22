@@ -144,33 +144,6 @@ class EncryptedVaultStorage {
     return jsonDecode(jsonStr) as Map<String, dynamic>;
   }
 
-  /// Writes transfer state journal for fault tolerance & resumable recovery
-  static Future<void> persistJournal({
-    required Map<String, dynamic> journalJson,
-    required enc.Key masterKey,
-  }) async {
-    final jsonBytes = Uint8List.fromList(utf8.encode(jsonEncode(journalJson)));
-    await saveEncryptedFile(
-      fileName: _journalFileName,
-      payload: jsonBytes,
-      masterKey: masterKey,
-    );
-  }
-
-  /// Loads transfer state journal
-  static Future<Map<String, dynamic>?> loadJournal({
-    required enc.Key masterKey,
-  }) async {
-    final bytes = await readEncryptedFile(
-      fileName: _journalFileName,
-      masterKey: masterKey,
-    );
-    if (bytes == null) return null;
-
-    final jsonStr = utf8.decode(bytes);
-    return jsonDecode(jsonStr) as Map<String, dynamic>;
-  }
-
   /// Secure Wipe of all local vault caches (Emergency Lockdown / Sign Out)
   static Future<void> securePurgeAllLocalData() async {
     if (kIsWeb) {
