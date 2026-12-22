@@ -160,6 +160,7 @@ With an Android phone or emulator connected, this checks the native parts:
 
 ```bash
 flutter test integration_test/device_media_test.dart
+flutter test integration_test/native_crypto_test.dart
 ```
 
 If you change the key derivation or the file format, existing files can become unreadable. The Python and Dart

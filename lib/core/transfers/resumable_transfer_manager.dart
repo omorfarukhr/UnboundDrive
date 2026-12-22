@@ -1,9 +1,13 @@
+import 'dart:async';
+import 'dart:math';
 import 'dart:typed_data';
 import 'package:encrypt/encrypt.dart' as enc;
 import '../network/circuit_breaker.dart';
 import '../network/load_balanced_transfer_pool.dart';
 import '../security/isolate_crypto_worker.dart';
 import '../security/zero_knowledge_crypto.dart';
+import 'sealed_part.dart';
+import 'speed_meter.dart';
 
 /// Where Telegram stored an uploaded chunk
 class UploadedMessage {
@@ -70,6 +74,20 @@ class ChunkRecord {
       );
 }
 
+enum UploadStage { encrypting, sending, confirming }
+
+class UploadProgress {
+  /// From 0 to 1. It is 1 only once Telegram has confirmed every part.
+  final double fraction;
+  final int bytes;
+
+  /// Empty while it is not known.
+  final String speed;
+  final UploadStage stage;
+
+  const UploadProgress({required this.fraction, required this.bytes, required this.speed, required this.stage});
+}
+
 /// ResumableTransferManager
 /// ----------------------------------------------------
 /// Military-Grade Resilient File Transmission Controller
@@ -96,85 +114,91 @@ class ResumableTransferManager {
 
   /// Uploads the chunks that are not in [completed] yet. [onChunkDone] is called
   /// after each one, so the caller can remember it for a later resume.
+  ///
+  /// [uploadFn] reports with `onSent` how much of the part has arrived, from 0 to 1.
   Future<List<ChunkRecord>> executeResumableUpload({
-    required int totalChunks,
-    required Future<Uint8List> Function(int index) readChunk,
-    required enc.Key masterKey,
-    required Future<UploadedMessage> Function(int chunkIndex, Uint8List encryptedData, String hash) uploadFn,
+    required int totalBytes,
+    required int chunkSize,
+    required Future<SealedPart> Function(int start, int end) seal,
+    required Future<UploadedMessage> Function(int index, SealedPart part, void Function(double sent) onSent) uploadFn,
     Map<int, ChunkRecord> completed = const {},
     void Function(Map<int, ChunkRecord> completed)? onChunkDone,
-    void Function(double progress, int bytesUploaded, String speed)? onProgress,
+    void Function(UploadProgress progress)? onProgress,
   }) async {
+    final totalChunks = (totalBytes / chunkSize).ceil();
+    int lengthOf(int index) => min(chunkSize, totalBytes - index * chunkSize);
+
     final done = {...completed};
-    final resumedBytes = done.values.fold<int>(0, (sum, c) => sum + c.byteLength);
+    final missingIndices = [
+      for (int i = 0; i < totalChunks; i++)
+        if (!done.containsKey(i)) i,
+    ];
 
-    final keyBytes = Uint8List.fromList(masterKey.bytes);
+    final sent = <int, double>{}; // parts on their way
+    final meter = SpeedMeter();
     final stopwatch = Stopwatch()..start();
-
-    final missingIndices = <int>[];
-    for (int i = 0; i < totalChunks; i++) {
-      if (!done.containsKey(i)) {
-        missingIndices.add(i);
-      }
+    void report() {
+      final confirmed = done.values.fold<int>(0, (sum, c) => sum + c.byteLength);
+      final underway = sent.entries.fold<double>(0, (sum, e) => sum + lengthOf(e.key) * e.value).round();
+      final bytes = min(confirmed + underway, totalBytes);
+      final isDone = done.length == totalChunks;
+      final hasStarted = sent.isNotEmpty || done.length > completed.length;
+      final speed = hasStarted ? meter.add(stopwatch.elapsed, bytes) : 0.0;
+      final isKnown = !meter.averageOnly || done.length > completed.length;
+      onProgress?.call(UploadProgress(
+        // Only Telegram's confirmation makes it 100%
+        fraction: isDone ? 1 : min(bytes / totalBytes, 0.99),
+        bytes: bytes,
+        speed: isKnown && bytes < totalBytes ? formatSpeed(speed) : "",
+        stage: !hasStarted
+            ? UploadStage.encrypting
+            : bytes >= totalBytes && !isDone
+                ? UploadStage.confirming
+                : UploadStage.sending,
+      ));
     }
 
-    // Process remaining chunks through the load-balanced worker pool
-    // Each worker reads its own part, so only a few parts are in memory at a time
-    await _pool.processChunks<void>(
-      chunks: List.filled(missingIndices.length, Uint8List(0)),
-      task: (slotIndex, _) async {
-        final originalIndex = missingIndices[slotIndex];
-        final chunkBytes = await readChunk(originalIndex);
-
-        // Background isolate: Calculate SHA-256 hash & encrypt chunk
-        final hash = await IsolateCryptoWorker.computeSha256Checksum(chunkBytes);
-        final encryptedChunk = await IsolateCryptoWorker.sealEnvelope(
-          payload: chunkBytes,
-          keyBytes: keyBytes,
-        );
-
-        // Upload chunk to Telegram via network callback
-        final uploaded = await _circuitBreaker.execute(() => uploadFn(
-              originalIndex,
-              encryptedChunk,
-              hash,
-            ));
-
-        done[originalIndex] = ChunkRecord(
-          index: originalIndex,
-          telegramMessageId: uploaded.messageId,
-          chatId: uploaded.chatId,
-          sha256Hash: hash,
-          byteLength: chunkBytes.length,
-        );
-        onChunkDone?.call(Map.of(done));
-
-        // Compute real-time upload speed and progress
-        if (onProgress != null) {
-          final completedBytes = done.values.fold<int>(
-            0,
-            (sum, item) => sum + item.byteLength,
-          );
-          onProgress(
-            done.length / totalChunks,
-            completedBytes,
-            formatSpeed(completedBytes - resumedBytes, stopwatch.elapsed),
-          );
-        }
-      },
-    );
-
-    // Return ordered list of all chunks
-    final result = <ChunkRecord>[];
-    for (int i = 0; i < totalChunks; i++) {
-      final chunk = done[i];
-      if (chunk == null) {
-        throw StateError("Upload failed: Missing chunk index $i after completion.");
-      }
-      result.add(chunk);
+    // Also while nothing arrives, or a stalled upload would keep showing its last speed
+    final ticker = Timer.periodic(const Duration(milliseconds: 500), (_) => report());
+    try {
+      // Each worker reads its own part, so only a few parts are in memory at a time
+      await _pool.processChunks<void>(
+        chunks: List.filled(missingIndices.length, Uint8List(0)),
+        task: (slotIndex, _) async {
+          final index = missingIndices[slotIndex];
+          final start = index * chunkSize;
+          final part = await seal(start, start + lengthOf(index));
+          try {
+            sent[index] = 0;
+            report(); // the speed counts from here, not from when encrypting began
+            final uploaded = await _circuitBreaker.execute(() => uploadFn(index, part, (fraction) {
+                  if (!sent.containsKey(index)) return; // a late report of a part that is done
+                  if (fraction > 0 && fraction < 1) meter.averageOnly = false;
+                  sent[index] = fraction.clamp(0.0, 1.0);
+                }));
+            done[index] = ChunkRecord(
+              index: index,
+              telegramMessageId: uploaded.messageId,
+              chatId: uploaded.chatId,
+              sha256Hash: part.sha256,
+              byteLength: lengthOf(index),
+            );
+          } finally {
+            sent.remove(index);
+            await part.dispose();
+          }
+          onChunkDone?.call(Map.of(done));
+          report();
+        },
+      );
+    } finally {
+      ticker.cancel();
     }
 
-    return result;
+    return [
+      for (int i = 0; i < totalChunks; i++)
+        done[i] ?? (throw StateError("Upload failed: Missing chunk index $i after completion.")),
+    ];
   }
 
   static bool _isUbdEnvelope(Uint8List bytes) {
@@ -244,7 +268,7 @@ class ResumableTransferManager {
     void Function(double progress, String speed)? onProgress,
   }) async {
     final keys = _keyBytes([masterKey, ...fallbackKeys]);
-    final speed = _SpeedMeter();
+    final speed = _AverageSpeed();
     int finished = 0;
     final parts = await _pool.processChunks<Uint8List>(
       chunks: List.filled(chunkRecords.length, Uint8List(0)),
@@ -270,7 +294,7 @@ class ResumableTransferManager {
     void Function(double progress, String speed)? onProgress,
   }) async* {
     final keys = _keyBytes([masterKey, ...fallbackKeys]);
-    final speed = _SpeedMeter();
+    final speed = _AverageSpeed();
     for (int i = 0; i < chunkRecords.length; i++) {
       final part = await _fetchChunk(chunkRecords[i], keys, isEncrypted, downloadFn);
       yield part;
@@ -289,20 +313,18 @@ class _CannotOpen extends StateError {
   String toString() => message;
 }
 
-class _SpeedMeter {
+class _AverageSpeed {
   final Stopwatch _watch = Stopwatch()..start();
   int _bytes = 0;
 
   String add(int bytes) {
     _bytes += bytes;
-    return formatSpeed(_bytes, _watch.elapsed);
+    final elapsed = _watch.elapsedMilliseconds;
+    return elapsed == 0 ? "" : formatSpeed(_bytes * 1000 / elapsed);
   }
 }
 
-String formatSpeed(int bytes, Duration elapsed) {
-  if (elapsed.inMilliseconds == 0) return "";
-  final mbPerSecond = bytes / (1024 * 1024) / (elapsed.inMilliseconds / 1000);
-  return mbPerSecond >= 1
-      ? "${mbPerSecond.toStringAsFixed(1)} MB/s"
-      : "${(mbPerSecond * 1024).toStringAsFixed(0)} KB/s";
+String formatSpeed(double bytesPerSecond) {
+  final kb = bytesPerSecond / 1024;
+  return kb >= 1024 ? "${(kb / 1024).toStringAsFixed(1)} MB/s" : "${kb.toStringAsFixed(0)} KB/s";
 }

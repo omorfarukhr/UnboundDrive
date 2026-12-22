@@ -13,6 +13,7 @@ import 'package:unbounddrive/core/telegram/bridge_session.dart';
 import 'package:unbounddrive/core/telegram/http_bridge_backend.dart';
 import 'package:unbounddrive/core/telegram/vault_messages.dart';
 import 'package:unbounddrive/core/transfers/resumable_transfer_manager.dart';
+import 'package:unbounddrive/core/transfers/sealed_part.dart';
 import 'package:unbounddrive/features/auth/data/telegram_auth_service.dart';
 import 'package:unbounddrive/features/auth/domain/models/auth_state.dart';
 import 'package:unbounddrive/features/auth/presentation/controllers/auth_controller.dart';
@@ -84,7 +85,8 @@ class FakeAuthBackend extends HttpBridgeBackend {
     required String apiId,
     required String apiHash,
   }) async =>
-      const AuthState(status: AuthStatus.codeSent, phoneNumber: phone, phoneCodeHash: 'x');
+      const AuthState(
+          status: AuthStatus.codeSent, phoneNumber: phone, phoneCodeHash: 'x', loginCode: LoginCode(length: 5));
 
   @override
   Future<AuthState> verifyCode({
@@ -128,7 +130,7 @@ void main() {
         bridge.requests.clear();
         await backend
             .uploadChunk(
-              encryptedBytes: Uint8List(1),
+              part: SealedPart.memory(Uint8List(1), sha256: ''),
               fileName: 'a',
               uploadId: 'u',
               chunkIndex: 0,

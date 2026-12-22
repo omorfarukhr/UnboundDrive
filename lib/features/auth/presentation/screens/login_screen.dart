@@ -56,7 +56,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
 
     // Listen for code sent transition
     ref.listen<AuthState>(authControllerProvider, (previous, next) {
-      if (next.status == AuthStatus.codeSent && next.phoneNumber != null) {
+      // A code requested again on the next screen is handled there
+      final isVisible = ModalRoute.of(context)?.isCurrent ?? true;
+      if (isVisible && next.status == AuthStatus.codeSent && next.phoneNumber != null) {
         Navigator.push(
           context,
           MaterialPageRoute(

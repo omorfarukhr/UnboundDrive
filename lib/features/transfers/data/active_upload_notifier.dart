@@ -14,9 +14,9 @@ class ActiveUploadNotifier extends StateNotifier<ActiveUploadState> {
       fileName: fileName,
       totalBytes: totalBytes,
       bytesTransferred: 0,
-      progress: 0.05,
-      speed: "0 KB/s",
-      stage: "🔐 Zero-Knowledge AES-256 Encryption...",
+      progress: 0,
+      speed: "",
+      stage: "Preparing",
       isSuccess: false,
       error: null,
     );
@@ -29,7 +29,6 @@ class ActiveUploadNotifier extends StateNotifier<ActiveUploadState> {
     required String stage,
   }) {
     state = state.copyWith(
-      isUploading: progress < 1.0,
       progress: progress.clamp(0.0, 1.0),
       bytesTransferred: bytesTransferred,
       speed: speed,

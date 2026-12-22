@@ -2,6 +2,7 @@ import 'dart:isolate';
 import 'package:flutter/foundation.dart';
 import 'package:crypto/crypto.dart';
 import 'package:encrypt/encrypt.dart' as enc;
+import '../platform/native_crypto.dart';
 import 'argon2id_kdf.dart';
 import 'hardware_security_manager.dart';
 import 'zero_knowledge_crypto.dart';
@@ -125,6 +126,12 @@ class IsolateCryptoWorker {
         envelopeBytes: envelopeBytes,
         key: encKey,
       );
+    }
+
+    // Below this size, the detour through files takes longer than it saves
+    if (envelopeBytes.length > 512 * 1024 && NativeCrypto.isSupported) {
+      final opened = await NativeCrypto.open(envelope: envelopeBytes, key: keyBytes);
+      return opened ?? (throw const SecurityException("The key is wrong or the file was changed."));
     }
 
     final params = _OpenParams(envelopeBytes: envelopeBytes, keyBytes: Uint8List.fromList(keyBytes));

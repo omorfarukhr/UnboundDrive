@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 import '../../features/auth/domain/models/auth_state.dart';
 import '../transfers/resumable_transfer_manager.dart';
+import '../transfers/sealed_part.dart';
 import 'telegram_backend_stub.dart'
     if (dart.library.io) 'tdlib_native_backend.dart'
     if (dart.library.html) 'http_bridge_backend.dart' as impl;
@@ -35,8 +36,9 @@ abstract class TelegramVaultBackend {
 
   /// [uploadId] is shared by all chunks of one upload and differs between
   /// uploads, so parts of two files with the same name are never mixed up.
+  /// [onProgress] is told what Telegram has received, not what was handed over.
   Future<UploadedMessage> uploadChunk({
-    required Uint8List encryptedBytes,
+    required SealedPart part,
     required String fileName,
     required String uploadId,
     required int chunkIndex,

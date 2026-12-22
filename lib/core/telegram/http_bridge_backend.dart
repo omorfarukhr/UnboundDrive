@@ -8,6 +8,7 @@ import '../../features/auth/domain/models/auth_state.dart';
 import '../constants/network_config.dart';
 import '../constants/telegram_constants.dart';
 import '../transfers/resumable_transfer_manager.dart';
+import '../transfers/sealed_part.dart';
 import 'bridge_session.dart';
 import 'telegram_backend.dart';
 import 'vault_messages.dart';
@@ -100,6 +101,7 @@ class HttpBridgeBackend implements TelegramVaultBackend {
         status: AuthStatus.codeSent,
         phoneNumber: cleanPhone,
         phoneCodeHash: login.id,
+        loginCode: login.code,
       );
     } catch (e) {
       return AuthState(status: AuthStatus.error, errorMessage: "$e");
@@ -229,7 +231,7 @@ class HttpBridgeBackend implements TelegramVaultBackend {
 
   @override
   Future<UploadedMessage> uploadChunk({
-    required Uint8List encryptedBytes,
+    required SealedPart part,
     required String fileName,
     required String uploadId,
     required int chunkIndex,
@@ -254,11 +256,13 @@ class HttpBridgeBackend implements TelegramVaultBackend {
       "X-File-Size": totalSize.toString(),
     };
 
+    final body = await part.bytes();
     final response = await _send(
       userPhone,
       (auth) => http
-          .post(uri, headers: {...headers, ...auth}, body: encryptedBytes)
-          .timeout(const Duration(seconds: 300)),
+          .post(uri, headers: {...headers, ...auth}, body: body)
+          // Enough for 32 KB/s. The bridge answers when Telegram has the file
+          .timeout(Duration(seconds: 120 + body.length ~/ (32 * 1024))),
     );
 
     if (response.statusCode == 200) {

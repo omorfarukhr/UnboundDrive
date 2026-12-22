@@ -4,18 +4,10 @@ import 'circuit_breaker.dart';
 
 typedef ChunkWorkerFunction = Future<dynamic> Function(int chunkIndex, Uint8List chunkData);
 
-/// LoadBalancedTransferPool
-/// ----------------------------------------------------
-/// High-Throughput Scalable Worker Pool for MTProto Transmissions
-///
-/// Features:
-/// 1. Concurrency Limiter: Manages 2 to 8 parallel chunk upload streams.
-/// 2. Dynamic Backpressure & Adaptive Throttling: Automatically tunes
-///    concurrency based on network latency and Telegram rate limits.
-/// 3. Zero Head-of-Line Blocking: Independent chunk workers.
+/// Runs the parts of a transfer in parallel, up to [maxConcurrentWorkers] at once,
+/// and tries each one three times.
 class LoadBalancedTransferPool {
-  int maxConcurrentWorkers;
-  final bool enableAdaptiveTuning;
+  final int maxConcurrentWorkers;
   final CircuitBreaker circuitBreaker;
 
   int _activeWorkers = 0;
@@ -23,7 +15,6 @@ class LoadBalancedTransferPool {
 
   LoadBalancedTransferPool({
     this.maxConcurrentWorkers = 4,
-    this.enableAdaptiveTuning = true,
     CircuitBreaker? circuitBreaker,
   }) : circuitBreaker = circuitBreaker ?? CircuitBreaker(serviceName: "MTProtoPool");
 
@@ -51,7 +42,6 @@ class LoadBalancedTransferPool {
       }
 
       final workerFuture = () async {
-        final stopwatch = Stopwatch()..start();
         int attempts = 0;
         const maxRetries = 3;
 
@@ -59,10 +49,6 @@ class LoadBalancedTransferPool {
           try {
             final result = await circuitBreaker.execute(() => task(chunkIndex, chunkData));
             results[chunkIndex] = result;
-            stopwatch.stop();
-
-            // Adaptive concurrency tuning
-            _tuneConcurrency(latencyMs: stopwatch.elapsedMilliseconds);
             break;
           } catch (e) {
             attempts++;
@@ -108,18 +94,6 @@ class LoadBalancedTransferPool {
     if (_waitQueue.isNotEmpty) {
       final nextWorker = _waitQueue.removeAt(0);
       nextWorker.complete();
-    }
-  }
-
-  /// Automatically scales concurrency up or down based on latency
-  void _tuneConcurrency({required int latencyMs}) {
-    if (!enableAdaptiveTuning) return;
-    if (latencyMs < 300 && maxConcurrentWorkers < 6) {
-      // Fast connection, expand pool
-      maxConcurrentWorkers++;
-    } else if (latencyMs > 2500 && maxConcurrentWorkers > 2) {
-      // High latency or congestion, throttle back to prevent packet loss
-      maxConcurrentWorkers--;
     }
   }
 }

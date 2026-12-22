@@ -24,6 +24,7 @@ if sys.platform == "win32":
 from aiohttp import web
 from telethon import TelegramClient, errors, utils
 from telethon.sessions import MemorySession, SQLiteSession
+from telethon.tl import functions, types
 from telethon.tl.functions.channels import CreateChannelRequest
 
 # Telegram API credentials (official desktop client fallback or .env)
@@ -216,6 +217,36 @@ def error_response(message: str, status: int, **extra):
 
 LOGIN_EXPIRED = "Login expired. Please request a new code."
 
+def describe_code(sent):
+    """How long the login code is and where Telegram sent it, for the app to show."""
+    kind = getattr(sent, "type", None)
+    auth = types.auth
+    if isinstance(kind, auth.SentCodeTypeApp):
+        sent_to = "to the Telegram app on your other devices"
+    elif isinstance(kind, auth.SentCodeTypeEmailCode):
+        sent_to = f"by email to {kind.email_pattern}"
+    elif isinstance(kind, auth.SentCodeTypeCall):
+        sent_to = "in a phone call"
+    elif isinstance(kind, auth.SentCodeTypeMissedCall):
+        sent_to = "as the last digits of the number that calls you"
+    elif isinstance(kind, auth.SentCodeTypeFragmentSms):
+        sent_to = f"to {kind.url}"
+    elif isinstance(kind, (auth.SentCodeTypeSmsWord, auth.SentCodeTypeSmsPhrase)):
+        return {"length": None, "sent_to": "by SMS. It is made of words", "is_text": True}
+    elif isinstance(kind, (auth.SentCodeTypeSms, auth.SentCodeTypeFirebaseSms)):
+        sent_to = "by SMS"
+    else:
+        sent_to = ""
+    return {"length": getattr(kind, "length", None) or None, "sent_to": sent_to, "is_text": False}
+
+async def sign_in_with_email_code(client, phone, code_hash, code):
+    """Telethon's sign_in only knows codes that are sent to the phone."""
+    result = await client(functions.auth.SignInRequest(
+        phone, code_hash, email_verification=types.EmailVerificationCode(code)))
+    if isinstance(result, types.auth.AuthorizationSignUpRequired):
+        raise RuntimeError("This phone number is not registered on Telegram yet.")
+    return await client._on_login(result.user)
+
 async def handle_send_code(request):
     client = None
     login_id = None
@@ -243,11 +274,17 @@ async def handle_send_code(request):
         if not result:
             return error_response(str(last_error) or "Connection to Telegram timed out. Please tap Continue again.", 500)
 
+        if isinstance(getattr(result, "type", None), types.auth.SentCodeTypeSetUpEmailRequired):
+            return error_response(
+                "Telegram wants an email address for this account first. Set a login email in the official "
+                "Telegram app under Settings > Privacy and Security, then try again.", 400)
+
         login_id = secrets.token_urlsafe(24)
         pending_logins[login_id] = {
             "phone": phone,
             "client": client,
             "phone_code_hash": result.phone_code_hash,
+            "by_email": isinstance(getattr(result, "type", None), types.auth.SentCodeTypeEmailCode),
             "needs_password": False,
             "started": time.monotonic(),
         }
@@ -255,7 +292,8 @@ async def handle_send_code(request):
 
         # The app treats this value as opaque. It gets our login ID instead of Telegram's
         # hash, so an attempt can only be continued by whoever started it.
-        return web.json_response({"status": "ok", "phone_code_hash": login_id}, headers=get_cors_headers())
+        return web.json_response(
+            {"status": "ok", "phone_code_hash": login_id, "code": describe_code(result)}, headers=get_cors_headers())
 
     except errors.PhoneNumberInvalidError:
         return error_response("Invalid phone number format for Telegram.", 400)
@@ -328,17 +366,22 @@ async def handle_verify_code(request):
 
         await ensure_connected(login["client"])
         try:
-            user = await login["client"].sign_in(
-                phone=login["phone"],
-                code=data.get("code", "").strip(),
-                phone_code_hash=login["phone_code_hash"],
-            )
+            code = data.get("code", "").strip()
+            if login["by_email"]:
+                user = await sign_in_with_email_code(login["client"], login["phone"], login["phone_code_hash"], code)
+            else:
+                user = await login["client"].sign_in(
+                    phone=login["phone"],
+                    code=code,
+                    phone_code_hash=login["phone_code_hash"],
+                )
         except errors.SessionPasswordNeededError:
             login["needs_password"] = True
             print(f"[Telegram Bridge] 2FA Password needed for {login['phone']}", flush=True)
             return web.json_response({"status": "2fa_required"}, headers=get_cors_headers())
         return await complete_login(login_id, user)
-    except (errors.PhoneCodeInvalidError, errors.PhoneCodeEmptyError):
+    except (errors.PhoneCodeInvalidError, errors.PhoneCodeEmptyError,
+            errors.CodeInvalidError, errors.CodeEmptyError):
         return error_response("Invalid verification code.", 400)
     except errors.PhoneCodeExpiredError:
         await drop_login(login_id)
