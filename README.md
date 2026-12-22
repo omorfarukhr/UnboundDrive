@@ -1,156 +1,161 @@
-# 🚀 UnboundDrive
+# UnboundDrive
 
-> **Storage without limits. Break free from 15GB.**  
-> A sleek, privacy-focused, cross-platform mobile cloud drive that transforms Telegram's infinite cloud infrastructure into your personal, subscription-free Google Drive & Google Photos alternative.
+A personal cloud drive that keeps your files in a private Telegram channel. Files are encrypted on your
+device before they are uploaded, with a passphrase only you know.
 
-[![Platform](https://img.shields.io/badge/Platform-Android%20%7C%20iOS-blue.svg)](https://flutter.dev)
-[![Built with Flutter](https://img.shields.io/badge/Built%20with-Flutter%203-02569B?logo=flutter)](https://flutter.dev)
-[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Storage](https://img.shields.io/badge/Storage-Unlimited%20%E2%88%9E-purple.svg)](#)
-[![Encryption](https://img.shields.io/badge/Security-Client--Side%20AES--256-orange.svg)](#)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Flutter](https://img.shields.io/badge/Flutter-3.44%2B-02569B?logo=flutter)](https://flutter.dev)
 
----
+> **Status:** early and under active development. The encryption has not been independently audited.
+> Do not keep your only copy of important files here.
 
-## 🌟 Why UnboundDrive?
+## Features
 
-Tired of getting that annoying notification: *"Your Google storage is 90% full. Upgrade to Google One for $2.99/mo"*? 
+- Upload and download any file. Files over 50 MB are sent in 20 MB parts.
+- Interrupted uploads can be resumed, even after restarting the app. Only missing parts are sent again.
+- Folders, rename, move, search and filters for photos, videos and documents.
+- Preview for images, videos and text files.
+- Public share links that open in any browser. The key is part of the link and is never sent to the server.
+- Your files and folders appear on every device where you log in and enter your passphrase.
+- Optional hardware: a [Raspberry Pi upload folder, an ESP32 camera and YubiKey unlock](embedded/README.md).
 
-Traditional cloud storage providers trap you in recurring monthly fees while locking your personal memories behind arbitrary caps. **UnboundDrive** leverages Telegram's globally distributed, high-speed, and free cloud storage infrastructure to give you a true **personal cloud drive with zero subscriptions**.
-
----
-
-## ✨ Key Features
-
-- ☁️ **Infinite Cloud Storage:** No 15GB limits. No monthly subscriptions. Store photos, 4K videos, documents, and backups forever.
-- 📸 **Smart Auto-Backup:** Runs quietly in the background like Google Photos. Automatically backs up new camera shots and videos when connected to Wi-Fi.
-- ⚡ **Parallel, Resumable Uploads:** Files over 50 MB are sent in parallel 20 MB parts. An interrupted upload continues with the missing parts, even after restarting the app.
-- 🔗 **Direct Browser & IDM Sharing:** Generate direct streaming links so anyone can view or download your files with 1 click without needing Telegram or logging in.
-- 🔒 **Zero-Knowledge Security (AES-256):** Optional client-side military-grade encryption. Your files are encrypted on your device *before* reaching the cloud—even Telegram cannot read them.
-- 🗂️ **Google Drive-Class Organization:** Clean folder trees, instant search, grid/list toggle, and in-app media preview (Photos, Videos, PDFs).
-- 🧩 **2GB+ Auto-Chunking:** Seamlessly splits large files (>2GB) during upload and reassembles them automatically on download.
-
----
-
-## 🏗️ System Architecture
+## How it works
 
 ```mermaid
-flowchart TD
-    User["📱 UnboundDrive Mobile App (Flutter)"]
-    
-    subgraph CoreEngine ["⚡ Core Client Layer"]
-        Riverpod["State Management (Riverpod)"]
-        LocalDB["Local Metadata Cache (Hive/SQLite)"]
-        AutoSync["Background Auto-Backup (WorkManager)"]
-        Crypto["AES-256-GCM Client Encryption"]
-    end
-    
-    subgraph TelegramEngine ["📡 Telegram Cloud Engine"]
-        TDLib["TDLib (Telegram Database Library)"]
-        MTProto["MTProto Protocol"]
-    end
-    
-    subgraph Cloud ["☁️ Telegram Distributed Storage"]
-        PrivateChannel["User's Private Vault Channel"]
-        GlobalDC["Global Telegram Data Centers"]
-    end
-
-    User --> Riverpod
-    Riverpod --> LocalDB
-    Riverpod --> AutoSync
-    Riverpod --> Crypto
-    Crypto --> TDLib
-    TDLib --> MTProto
-    MTProto --> PrivateChannel
-    PrivateChannel --> GlobalDC
+flowchart LR
+    Android["Android app"] -->|TDLib| Telegram["Your private Telegram channel"]
+    Web["Web app"] --> Bridge["Bridge (Python, on your PC)"]
+    Bridge -->|Telethon| Telegram
+    Android -.->|"share links only"| Bridge
+    Browser["Anyone with a share link"] --> Bridge
 ```
 
----
+| Platform | State |
+| --- | --- |
+| Android | Talks to Telegram directly. The bridge is only needed for share links |
+| Web | Needs the bridge |
+| iOS | Not working yet: TDLib has to be built and added for iOS first |
+| Windows, macOS, Linux | Project files exist, but these versions are untested. They use the bridge |
 
-## 🔒 Military-Grade Zero-Knowledge Cryptography
+## Getting started
 
-Security in UnboundDrive is **mathematically unbreakable** by design. Your master key never touches Telegram or any third-party server.
+You need [Flutter](https://docs.flutter.dev/get-started/install) 3.44 or newer. The web version and share links
+also need Python 3.9 or newer.
 
-* **Key Derivation (KDF):** `PBKDF2-HMAC-SHA512` with **100,000+ rounds** and a 32-byte cryptographically secure random salt.
-* **Authenticated Encryption (EtM):** `AES-256` in CBC mode paired with an authenticating `HMAC-SHA256` digest (Encrypt-then-MAC).
-* **Metadata Blinding:** Filenames, extensions, file sizes, and directory trees are 100% encrypted inside binary `.ubd` envelopes. Telegram's servers only see opaque binary blobs with no identifying info.
-* **Constant-Time Verification:** Signature comparison uses constant-time byte algorithms to neutralize timing side-channel attacks.
-
----
-
-## 🔌 Embedded Systems & Hardware Integration
-
-* 📦 **UnboundBox:** A Raspberry Pi folder, also usable as a Samba share, whose files are encrypted and uploaded to your vault.
-* 📹 **UnboundCam:** An **ESP32-CAM** that sends motion clips to the UnboundBox, which stores them in your vault as videos.
-* 🔑 **YubiKey:** In the Android app, a YubiKey (NFC or USB) can protect the vault passphrase saved on the phone.
-
-👉 *See the full [Embedded Documentation & Gateway Guide](embedded/README.md).*
-
----
-
-## 📂 Project Structure
-
-```
-unbounddrive/
-├── embedded/              # Raspberry Pi / Embedded Linux & IoT gateway
-│   ├── README.md          # Hardware guide
-│   ├── unbound_box_gateway.py
-│   └── unbound_cam/       # ESP32-CAM firmware
-├── android/               # Native Android configuration
-├── ios/                   # Native iOS configuration
-├── lib/
-│   ├── app/               # App configuration, themes, routing
-│   ├── core/              # Security (AES-256-EtM), utils, constants
-│   └── features/          # Feature modules (auth, drive, backup, transfers)
-├── pubspec.yaml           # Dependencies and assets
-└── README.md
+```bash
+git clone https://github.com/omorfarukhr/UnboundDrive.git
+cd UnboundDrive
+flutter pub get
 ```
 
----
+### Android
 
-## 🚀 Getting Started
+Connect a phone with USB debugging turned on and run:
 
-### Prerequisites
+```bash
+flutter run
+```
 
-- [Flutter SDK](https://flutter.dev/docs/get-started/install) (v3.19+)
-- Dart SDK (v3.3+)
-- Android Studio / Xcode
-- Telegram API Credentials ([my.telegram.org](https://my.telegram.org)):
-  - `API_ID`
-  - `API_HASH`
+### Web
 
-### Installation
+Run everything from the project folder.
 
-1. **Clone the repository:**
+1. Install the bridge's packages and build the web app:
+
    ```bash
-   git clone https://github.com/YOUR_USERNAME/unbounddrive.git
-   cd unbounddrive
+   pip install aiohttp telethon
+   flutter build web
    ```
 
-2. **Install dependencies:**
+2. Start the bridge and leave it running:
+
    ```bash
-   flutter pub get
+   python server/telegram_bridge.py
    ```
 
-3. **Configure Environment:**
-   Create a `.env` file in the root directory:
-   ```env
-   TELEGRAM_API_ID=your_api_id_here
-   TELEGRAM_API_HASH=your_api_hash_here
-   ```
+3. In a second terminal, start the web server and open <http://localhost:8085>:
 
-4. **Run the App:**
    ```bash
-   flutter run
+   python server/web_server.py
    ```
 
----
+Update the bridge and the web app together. Mixing versions breaks sync, download and delete.
 
-## 🔒 Privacy & Legal Notice
+### Your own Telegram API ID
 
-UnboundDrive is an independent client that uses the official Telegram API in compliance with Telegram's API Terms of Service. UnboundDrive is not affiliated with, endorsed, or sponsored by Telegram FZ-LLC. Your data is stored directly in your personal Telegram private cloud.
+Get an API ID and hash at <https://my.telegram.org> and use them instead of the built-in ones, which belong to
+Telegram Desktop. Telegram may limit accounts that use the ID of another app.
 
----
+- **Bridge:** set `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` as environment variables before starting it.
+  A `.env` file is not read.
+- **Android app:** replace the defaults in `lib/core/telegram/tdlib_native_backend.dart` and
+  `lib/features/auth/presentation/controllers/auth_controller.dart`.
 
-## 📄 License
+### Share links from a phone or for other devices
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+By default only your own PC can reach the bridge. To let other devices in your network connect:
+
+```bash
+python server/telegram_bridge.py --lan
+```
+
+Then set the address of your PC, for example `http://192.168.1.20:8086`, in the app under
+**Settings > Public Share Relay URL**. The first time you share from a phone, the app asks for a Telegram login code.
+
+For links that work outside your home, the bridge has to be reachable from the internet. Put it behind a reverse
+proxy with HTTPS. If you host the web app somewhere else than on `localhost`, add its address to
+`UNBOUND_ALLOWED_ORIGINS`.
+
+## Security
+
+**What is protected.** File contents are encrypted with AES-256-CBC and authenticated with HMAC-SHA256 before they
+leave your device. The list of files and folders is stored in Telegram in the same way.
+
+**If you forget the passphrase, your files are lost.** Nobody can reset it.
+
+What you should know before trusting it with something:
+
+- **Telegram can see the names** of your files, their approximate size and when they were uploaded. Renaming a file
+  in the app does not change the name in Telegram.
+- **Use a long passphrase.** The key is derived with a function made for this project. It is called Argon2id in the
+  code, but it is not the standard algorithm and it uses only about 128 KB of memory, so short passphrases can be guessed.
+- **The app keeps a readable copy** of the file list, including thumbnails and text previews, in its own storage on
+  your device.
+- **The bridge can access your whole Telegram account,** not only the vault. The `server/*.session` files are logins.
+  Never share or commit them.
+- **The bridge speaks plain HTTP.** Use `--lan` only in a network you trust.
+
+## Known limits
+
+- A file is loaded into memory completely, so very large files can fail on devices with little memory.
+- Files up to 50 MB are sent in one piece and start over after an interruption.
+- Automatic background backup does not exist yet. The settings page only stores your preferences.
+- There is no preview for PDF and Office files, and audio files cannot be played in the app.
+
+## Project structure
+
+```
+lib/                 Flutter app
+  core/              encryption, transfers, Telegram backends
+  features/          login, drive, transfers, backup settings
+server/              bridge for the web app and share links
+embedded/            Raspberry Pi gateway and ESP32 camera firmware
+test/                app tests
+```
+
+## Contributing
+
+Issues and pull requests are welcome. Please run the tests first. They use a fake Telegram and need no account.
+
+```bash
+pip install aiohttp telethon cryptography
+flutter test
+python -m unittest server/test_telegram_bridge.py embedded/test_gateway.py
+```
+
+If you change the key derivation or the file format, existing files can become unreadable. The Python and Dart
+versions have to stay identical, which the tests check.
+
+## License
+
+[MIT](LICENSE). UnboundDrive is not affiliated with, endorsed or sponsored by Telegram.
