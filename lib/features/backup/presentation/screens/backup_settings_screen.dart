@@ -1,208 +1,129 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import '../../../../app/theme/app_colors.dart';
+import '../../../../core/platform/device_media.dart';
 import '../../../auth/presentation/controllers/auth_controller.dart';
-import '../../../drive/presentation/controllers/drive_controller.dart';
-import '../../../drive/presentation/widgets/vault_passphrase_dialog.dart';
-import '../../../transfers/data/active_upload_notifier.dart';
+import '../../../drive/presentation/widgets/require_passphrase.dart';
+import '../../data/camera_backup.dart';
 
-class BackupSettingsScreen extends ConsumerStatefulWidget {
+class BackupSettingsScreen extends ConsumerWidget {
   const BackupSettingsScreen({super.key});
 
-  @override
-  ConsumerState<BackupSettingsScreen> createState() => _BackupSettingsScreenState();
-}
-
-class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
-  bool _autoBackupEnabled = false;
-  bool _backupPhotos = true;
-  bool _backupVideos = true;
-  bool _wifiOnly = true;
-  bool _whileCharging = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _loadPrefs();
-  }
-
-  Future<void> _loadPrefs() async {
-    final prefs = await SharedPreferences.getInstance();
-    if (!mounted) return;
-    setState(() {
-      _autoBackupEnabled = prefs.getBool("ubd_pref_auto_backup") ?? false;
-      _backupPhotos = prefs.getBool("ubd_pref_backup_photos") ?? true;
-      _backupVideos = prefs.getBool("ubd_pref_backup_videos") ?? true;
-      _wifiOnly = prefs.getBool("ubd_pref_wifi_only") ?? true;
-      _whileCharging = prefs.getBool("ubd_pref_while_charging") ?? false;
-    });
-  }
-
-  Future<void> _savePref(String key, bool value) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(key, value);
-  }
-
-  Future<void> _runManualBackup() async {
-    final auth = ref.read(authControllerProvider);
-    final driveCtrl = ref.read(driveControllerProvider.notifier);
-    String? pass = await driveCtrl.getSavedPassphrase(auth.phoneNumber);
-    if (pass == null || pass.isEmpty) {
-      if (!mounted) return;
-      pass = await VaultPassphraseDialog.prompt(
-        context,
-        phone: auth.phoneNumber,
-        isSetup: ref.read(driveControllerProvider).isEmpty,
-        subtitle: "Enter your Vault Passphrase to encrypt & back up selected photos or videos.",
-      );
-      if (pass == null || pass.isEmpty) return;
-      await driveCtrl.setVaultPassphrase(pass, auth.phoneNumber);
+  Future<void> _enable(BuildContext context, WidgetRef ref) async {
+    final phone = ref.read(authControllerProvider).phoneNumber;
+    final messenger = ScaffoldMessenger.of(context);
+    final backup = ref.read(cameraBackupProvider.notifier);
+    if (phone == null || await requirePassphrase(context, ref) == null) return;
+    if (!await backup.requestAccess()) {
+      messenger.showSnackBar(const SnackBar(
+        content: Text("Without access to your photos there is nothing to back up. You can allow it in Android's settings."),
+      ));
+      return;
     }
-    try {
-      await driveCtrl.pickAndUploadMedia(
-        masterPassword: pass,
-        userPhone: auth.phoneNumber,
-      );
-    } catch (e) {
-      ref.read(activeUploadProvider.notifier).failUpload(e.toString());
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final itemCount = ref.watch(driveControllerProvider).where((i) => !i.isFolder).length;
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text("Media Backup", style: TextStyle(fontWeight: FontWeight.bold)),
+    if (!context.mounted) return;
+    final includeExisting = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        backgroundColor: AppColors.darkCard,
+        title: const Text("What should be backed up?", style: TextStyle(color: AppColors.textLight)),
+        content: const Text(
+          "Backing up all existing photos and videos can take long and use a lot of data.",
+          style: TextStyle(color: AppColors.textMuted),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text("Everything")),
+          ElevatedButton(onPressed: () => Navigator.pop(context, false), child: const Text("Only new ones")),
+        ],
       ),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          // Status Card
-          Container(
-            padding: const EdgeInsets.all(18),
-            decoration: BoxDecoration(
-              color: AppColors.darkCard,
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: AppColors.darkBorder),
-            ),
-            child: Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: AppColors.primary.withValues(alpha: 0.15),
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                  child: const Icon(Icons.backup_rounded, color: AppColors.accent, size: 28),
+    );
+    if (includeExisting == null) return;
+    await backup.enable(includeExisting: includeExisting, phone: phone);
+    await backup.run(phone: phone);
+  }
+
+  static String _statusText(BackupStatus status) {
+    if (!status.enabled) return "Off";
+    if (status.isRunning) return "Uploading, ${status.remaining} left";
+    if (status.waitingFor != null) return "Waiting for ${status.waitingFor}";
+    final last = status.lastFinished?.toLocal().toString().substring(0, 16);
+    return last == null ? "On" : "Up to date since $last";
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final status = ref.watch(cameraBackupProvider);
+    final backup = ref.read(cameraBackupProvider.notifier);
+    final phone = ref.watch(authControllerProvider).phoneNumber;
+
+    Widget option(String title, String subtitle, bool value, void Function(bool) onChanged) => SwitchListTile(
+          title: Text(title, style: const TextStyle(color: AppColors.textLight)),
+          subtitle: Text(subtitle, style: const TextStyle(color: AppColors.textMuted, fontSize: 12)),
+          value: value,
+          onChanged: status.enabled ? onChanged : null,
+        );
+
+    return Scaffold(
+      appBar: AppBar(title: const Text("Camera backup", style: TextStyle(fontWeight: FontWeight.bold))),
+      body: !DeviceMedia.isSupported
+          ? const Center(
+              child: Padding(
+                padding: EdgeInsets.all(32),
+                child: Text(
+                  "Camera backup is available in the Android app.",
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: AppColors.textMuted),
                 ),
-                const SizedBox(width: 14),
-                Expanded(
+              ),
+            )
+          : ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
+                Card(
+                  child: SwitchListTile(
+                    secondary: Icon(
+                      status.enabled ? Icons.cloud_done_rounded : Icons.cloud_off_rounded,
+                      color: status.enabled ? AppColors.success : AppColors.textMuted,
+                    ),
+                    title: const Text(
+                      "Back up camera photos and videos",
+                      style: TextStyle(color: AppColors.textLight, fontWeight: FontWeight.w600),
+                    ),
+                    subtitle: Text(_statusText(status), style: const TextStyle(color: AppColors.textMuted)),
+                    value: status.enabled,
+                    onChanged: (on) => on ? _enable(context, ref) : backup.change(enabled: false),
+                  ),
+                ),
+                const Padding(
+                  padding: EdgeInsets.fromLTRB(12, 8, 12, 16),
+                  child: Text(
+                    "New pictures are encrypted and uploaded to the folder '${CameraBackup.folderName}' while the app is "
+                    "open. Android pauses it in the background, and it continues when you open the app again.",
+                    style: TextStyle(color: AppColors.textMuted, fontSize: 12, height: 1.4),
+                  ),
+                ),
+                Card(
                   child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        "$itemCount File(s) Protected in Vault",
-                        style: const TextStyle(color: AppColors.textLight, fontWeight: FontWeight.bold, fontSize: 16),
-                      ),
-                      const SizedBox(height: 4),
-                      const Text(
-                        "Tap Back Up Media Now to encrypt & upload photos/videos. OS background auto-sync activates with Native TDLib.",
-                        style: TextStyle(color: AppColors.textMuted, fontSize: 12),
-                      ),
+                      option("Photos", "From the camera folder", status.photos, (v) => backup.change(photos: v)),
+                      option("Videos", "Can be large", status.videos, (v) => backup.change(videos: v)),
+                      option("Only on Wi-Fi", "Do not use mobile data", status.wifiOnly, (v) => backup.change(wifiOnly: v)),
+                      option("Only while charging", "Saves battery", status.whileCharging,
+                          (v) => backup.change(whileCharging: v)),
                     ],
                   ),
                 ),
-              ],
-            ),
-          ),
-
-          const SizedBox(height: 24),
-          const Text("BACKUP PREFERENCES", style: TextStyle(color: AppColors.textMuted, fontSize: 12, fontWeight: FontWeight.bold, letterSpacing: 0.5)),
-          const SizedBox(height: 8),
-
-          Card(
-            child: Column(
-              children: [
-                SwitchListTile(
-                  value: _autoBackupEnabled,
-                  activeThumbColor: AppColors.accent,
-                  title: const Text("Auto-Backup Preference (Native Phase)", style: TextStyle(color: AppColors.textLight, fontWeight: FontWeight.w600)),
-                  subtitle: const Text("Save preference for upcoming background gallery worker", style: TextStyle(color: AppColors.textMuted, fontSize: 12)),
-                  onChanged: (val) {
-                    setState(() => _autoBackupEnabled = val);
-                    _savePref("ubd_pref_auto_backup", val);
-                  },
-                ),
-                const Divider(color: AppColors.darkBorder, height: 1),
-                SwitchListTile(
-                  value: _backupPhotos,
-                  activeThumbColor: AppColors.accent,
-                  title: const Text("Photos (DCIM & Camera)", style: TextStyle(color: AppColors.textLight)),
-                  onChanged: _autoBackupEnabled
-                      ? (val) {
-                          setState(() => _backupPhotos = val);
-                          _savePref("ubd_pref_backup_photos", val);
+                const SizedBox(height: 24),
+                ElevatedButton.icon(
+                  onPressed: status.enabled && !status.isRunning && phone != null
+                      ? () async {
+                          if (await requirePassphrase(context, ref) != null) await backup.run(phone: phone, now: true);
                         }
                       : null,
-                ),
-                const Divider(color: AppColors.darkBorder, height: 1),
-                SwitchListTile(
-                  value: _backupVideos,
-                  activeThumbColor: AppColors.accent,
-                  title: const Text("Videos", style: TextStyle(color: AppColors.textLight)),
-                  onChanged: _autoBackupEnabled
-                      ? (val) {
-                          setState(() => _backupVideos = val);
-                          _savePref("ubd_pref_backup_videos", val);
-                        }
-                      : null,
+                  icon: const Icon(Icons.backup_rounded),
+                  label: const Text("Back up now"),
                 ),
               ],
             ),
-          ),
-
-          const SizedBox(height: 24),
-          const Text("NETWORK & BATTERY", style: TextStyle(color: AppColors.textMuted, fontSize: 12, fontWeight: FontWeight.bold, letterSpacing: 0.5)),
-          const SizedBox(height: 8),
-
-          Card(
-            child: Column(
-              children: [
-                SwitchListTile(
-                  value: _wifiOnly,
-                  activeThumbColor: AppColors.accent,
-                  title: const Text("Back up over Wi-Fi only", style: TextStyle(color: AppColors.textLight, fontWeight: FontWeight.w600)),
-                  subtitle: const Text("Avoid using mobile data allowance", style: TextStyle(color: AppColors.textMuted, fontSize: 12)),
-                  onChanged: (val) {
-                    setState(() => _wifiOnly = val);
-                    _savePref("ubd_pref_wifi_only", val);
-                  },
-                ),
-                const Divider(color: AppColors.darkBorder, height: 1),
-                SwitchListTile(
-                  value: _whileCharging,
-                  activeThumbColor: AppColors.accent,
-                  title: const Text("Only while charging", style: TextStyle(color: AppColors.textLight)),
-                  subtitle: const Text("Conserve battery power during heavy uploads", style: TextStyle(color: AppColors.textMuted, fontSize: 12)),
-                  onChanged: (val) {
-                    setState(() => _whileCharging = val);
-                    _savePref("ubd_pref_while_charging", val);
-                  },
-                ),
-              ],
-            ),
-          ),
-
-          const SizedBox(height: 32),
-          ElevatedButton.icon(
-            onPressed: _runManualBackup,
-            icon: const Icon(Icons.cloud_upload_rounded),
-            label: const Text("Back Up Media Now"),
-          ),
-        ],
-      ),
     );
   }
 }

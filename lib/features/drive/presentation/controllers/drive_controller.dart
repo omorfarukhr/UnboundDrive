@@ -1,19 +1,19 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' as io;
-import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:encrypt/encrypt.dart' as enc;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import '../../../../core/security/encrypted_vault_storage.dart';
+import '../../../../core/platform/file_saver.dart';
 import '../../../../core/security/hardware_security_manager.dart';
 import '../../../../core/security/isolate_crypto_worker.dart';
 import '../../../../core/security/secure_vault_manifest.dart';
+import '../../../../core/telegram/bridge_session.dart';
 import '../../../../core/telegram/vault_messages.dart';
 import '../../../../core/transfers/resumable_transfer_manager.dart';
 import '../../../../core/transfers/upload_journal.dart';
+import '../../../../core/transfers/upload_source.dart';
 import '../../../../core/utils/thumbnail/thumbnail_helper.dart';
 import '../../../transfers/data/active_upload_notifier.dart';
 import '../../../transfers/data/transfer_manager.dart';
@@ -31,6 +31,8 @@ final driveControllerProvider = StateNotifierProvider<DriveController, List<Driv
   return DriveController(service, uploadNotifier);
 });
 
+enum _CloudMerge { upToDate, cloudIsBehind, locked }
+
 class DriveController extends StateNotifier<List<DriveItem>> {
   final VaultStorageService _storageService;
   final ActiveUploadNotifier _uploadNotifier;
@@ -40,6 +42,9 @@ class DriveController extends StateNotifier<List<DriveItem>> {
   /// leak files into each other.
   String? _currentPhone;
   String? _sessionPassphrase;
+
+  /// Deleted files and folders, so other devices do not bring them back.
+  Map<String, DateTime> _deleted = {};
 
   DriveController(this._storageService, this._uploadNotifier)
       : super(const []);
@@ -60,6 +65,26 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     return stored;
   }
 
+  /// Whether nobody has chosen a passphrase for this vault yet. Throws if
+  /// Telegram cannot be reached.
+  Future<bool> isNewVault([String? phone]) async {
+    // Older versions could fail to save the list, but their files are there
+    if (state.any((i) => !i.isFolder && i.isEncrypted)) return false;
+    return !await _storageService.hasCloudList(userPhone: phone ?? _currentPhone);
+  }
+
+  /// Whether [passphrase] is the one this vault was encrypted with. Files
+  /// uploaded with any other could not be opened together with the rest.
+  Future<bool> opensVault(String passphrase, [String? phone]) async {
+    final effectivePhone = phone ?? _currentPhone;
+    final list = await _storageService.readCloudList(
+      masterKey: await _deriveMasterKey(passphrase, effectivePhone),
+      userPhone: effectivePhone,
+    );
+    return !list.isLocked;
+  }
+
+  /// Stores a passphrase that was checked with [opensVault].
   Future<void> setVaultPassphrase(String passphrase, [String? phone]) async {
     final effectivePhone = phone ?? _currentPhone;
     _sessionPassphrase = passphrase;
@@ -68,7 +93,8 @@ class DriveController extends StateNotifier<List<DriveItem>> {
 
   /// Called when a user logs in (or the app restores a session). Sets the
   /// phone-scoped namespace and loads ONLY that user's persisted files, then
-  /// restores cloud manifest and syncs from Telegram.
+  /// restores cloud manifest and syncs from Telegram. Throws if Telegram cannot
+  /// be reached; the saved list is shown in that case.
   Future<void> loadAccountFiles(String? phone) async {
     _currentPhone = phone;
     _sessionPassphrase = await HardwareSecurityManager.getVaultPassphrase(phone);
@@ -76,9 +102,12 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     // Always start fresh for this account – never carry over another user's
     // in-memory state.
     state = const [];
+    _deleted = {};
 
     // 1. Load from phone-specific local cache
     await _loadPersistedItemsForPhone(phone);
+
+    unawaited(_shrinkOldThumbnails());
 
     // 2. If passphrase is available, restore folders & encrypted metadata from Telegram manifest
     if (_sessionPassphrase != null && _sessionPassphrase!.isNotEmpty) {
@@ -92,41 +121,68 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     await syncFromTelegram(phone);
   }
 
+  /// Takes over the folders, names and deletions other devices saved.
   Future<void> restoreCloudManifest(String passphrase, [String? phone]) async {
     final effectivePhone = phone ?? _currentPhone;
-    try {
-      final masterKey = await _deriveMasterKey(passphrase, effectivePhone);
-      final fallbacks = await _getLegacyFallbackKeys();
-      final remoteManifest = await _storageService.fetchLedgerFromTelegram(
-        masterKey: masterKey,
-        fallbackKeys: fallbacks,
-        userPhone: effectivePhone,
-      );
-      if (remoteManifest != null && remoteManifest.items.isNotEmpty) {
-        final mergedMap = {for (final item in state) item.id: item};
-        bool cloudIsBehind = false;
-        for (final remoteItem in remoteManifest.items) {
-          final existing = mergedMap[remoteItem.id];
-          if (existing != null && existing.isNewerThan(remoteItem)) {
-            cloudIsBehind = true; // changed here while the cloud copy could not be updated
-          } else if (existing != null) {
-            mergedMap[remoteItem.id] = remoteItem.copyWith(
-              rawBytes: existing.rawBytes,
-              thumbnailBytes: existing.thumbnailBytes ?? remoteItem.thumbnailBytes,
-              previewText: existing.previewText ?? remoteItem.previewText,
-            );
-          } else {
-            mergedMap[remoteItem.id] = remoteItem;
-          }
-        }
-        state = mergedMap.values.toList();
-        if (cloudIsBehind) {
-          await _persistCurrentState(masterKey, effectivePhone);
-        } else {
-          await _persistLedgerCache(effectivePhone);
-        }
+    final masterKey = await _deriveMasterKey(passphrase, effectivePhone);
+    final result = await _mergeCloudList(masterKey, effectivePhone);
+    if (result == _CloudMerge.locked) {
+      await forgetPassphrase(effectivePhone);
+      return;
+    }
+    if (effectivePhone != _currentPhone) return;
+    _persistLedgerCache(effectivePhone);
+    if (result == _CloudMerge.cloudIsBehind) _saveListToCloud(masterKey, effectivePhone);
+  }
+
+  Future<_CloudMerge> _mergeCloudList(enc.Key masterKey, String? phone) async {
+    final cloud = await _storageService.readCloudList(
+      masterKey: masterKey,
+      fallbackKeys: await _getLegacyFallbackKeys(),
+      userPhone: phone,
+    );
+    // The user switched accounts meanwhile: this list belongs to someone else
+    if (!mounted || phone != _currentPhone) return _CloudMerge.upToDate;
+    if (cloud.isLocked) return _CloudMerge.locked;
+    final manifest = cloud.manifest;
+    if (manifest == null) return state.isEmpty ? _CloudMerge.upToDate : _CloudMerge.cloudIsBehind;
+
+    bool isBehind = !cloud.isCurrent || _deleted.keys.any((id) => !manifest.deleted.containsKey(id));
+    for (final entry in manifest.deleted.entries) {
+      final known = _deleted[entry.key];
+      if (known == null || entry.value.isAfter(known)) _deleted[entry.key] = entry.value;
+    }
+
+    final cloudItems = {for (final item in manifest.items) item.id: item};
+    final merged = <DriveItem>[];
+    for (final item in state) {
+      final fromCloud = cloudItems.remove(item.id);
+      if (fromCloud == null || item.isNewerThan(fromCloud)) {
+        merged.add(item);
+        isBehind = true;
+      } else {
+        merged.add(fromCloud.copyWith(
+          rawBytes: item.rawBytes,
+          thumbnailBytes: item.thumbnailBytes,
+          previewText: item.previewText,
+        ));
       }
-    } catch (_) {}
+    }
+    merged.addAll(cloudItems.values);
+    state = merged.where((i) => !_isDeleted(i)).toList();
+    return isBehind ? _CloudMerge.cloudIsBehind : _CloudMerge.upToDate;
+  }
+
+  /// A change made after the deletion, on another device, keeps the item.
+  bool _isDeleted(DriveItem item) {
+    final at = _deleted[item.id];
+    return at != null && !(item.modifiedAt?.isAfter(at) ?? false);
+  }
+
+  /// Removes the saved passphrase from this device. It has to be entered again.
+  Future<void> forgetPassphrase(String? phone) async {
+    _sessionPassphrase = null;
+    await HardwareSecurityManager.clearVaultPassphrase(phone);
   }
 
   /// Called on pull-to-refresh or manual sync tap. Does NOT wipe state; instead
@@ -146,6 +202,7 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     _currentPhone = null;
     _sessionPassphrase = null;
     _journal = null;
+    _deleted = {};
     state = const [];
   }
 
@@ -168,59 +225,118 @@ class DriveController extends StateNotifier<List<DriveItem>> {
       // accounts and causes cross-account file leakage.
 
       if (savedJsonStr != null && savedJsonStr.isNotEmpty) {
-        final data = jsonDecode(savedJsonStr) as Map<String, dynamic>;
+        final isReadable = savedJsonStr.startsWith("{"); // saved by an older version
+        final json = isReadable
+            ? savedJsonStr
+            : utf8.decode(await IsolateCryptoWorker.openEnvelope(
+                envelopeBytes: base64Decode(savedJsonStr),
+                keyBytes: await HardwareSecurityManager.deviceKey(),
+              ));
+        if (phone != _currentPhone) return;
+        final data = jsonDecode(json) as Map<String, dynamic>;
         final manifest = SecureVaultManifest.fromJson(data);
-        if (manifest.items.isNotEmpty) {
-          state = manifest.items;
-        }
+        _deleted = {...manifest.deleted};
+        state = manifest.items;
+        if (isReadable) _persistLedgerCache(phone);
       }
     } catch (_) {}
   }
 
+  /// Older versions kept whole photos as thumbnails, which made the list huge.
+  Future<void> _shrinkOldThumbnails() async {
+    final phone = _currentPhone;
+    bool changed = false;
+    for (final item in [...state]) {
+      final old = item.thumbnailBytes;
+      if (old == null || old.length < 200 * 1024) continue;
+      final small = await ThumbnailHelper.imageThumbnail(old);
+      if (!mounted || phone != _currentPhone) return;
+      if (small == null || small.length >= old.length) continue;
+      state = [for (final i in state) i.id == item.id ? i.copyWith(thumbnailBytes: small) : i];
+      changed = true;
+    }
+    if (changed) _persistLedgerCache(phone);
+  }
+
   /// Persists the current state to the phone-specific SharedPreferences key.
-  Future<void> _persistLedgerCache([String? phone]) async {
-    final effectivePhone = phone ?? _currentPhone;
-    if (effectivePhone == null || effectivePhone.isEmpty) return;
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final manifest = SecureVaultManifest(
-        lastUpdated: DateTime.now(),
-        channelId: -100982736412,
-        items: state,
-      );
-      final jsonStr = jsonEncode(manifest.toJson());
-      // Save ONLY under the phone-specific key
-      await prefs.setString("ubd_cached_vault_ledger_$effectivePhone", jsonStr);
-    } catch (_) {}
+  /// Nothing waits for it: encrypting a long list takes a moment.
+  void _persistLedgerCache([String? phone]) => cacheWritten = cacheWritten.then((_) async {
+        // Writes are queued, or an older list could be written last
+        final owner = phone ?? _currentPhone;
+        if (!mounted || owner == null || owner.isEmpty || owner != _currentPhone) return;
+        try {
+          final list = _currentList();
+          final thumbnails = state.fold<int>(0, (sum, i) => sum + (i.thumbnailBytes?.length ?? 0));
+          final json = jsonEncode(list.toJson(
+            includeThumbnails: !kIsWeb || thumbnails < 2 * 1024 * 1024, // browsers allow about 5 MB
+          ));
+          final envelope = await IsolateCryptoWorker.sealEnvelope(
+            payload: utf8.encode(json),
+            keyBytes: await HardwareSecurityManager.deviceKey(),
+          );
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setString("ubd_cached_vault_ledger_$owner", base64Encode(envelope));
+        } catch (_) {
+          // Only a cache: Telegram has the list as well
+        }
+      });
+
+  @visibleForTesting
+  Future<void> cacheWritten = Future.value();
+
+  SecureVaultManifest _currentList() {
+    final expiry = DateTime.now().subtract(const Duration(days: 180));
+    _deleted.removeWhere((_, at) => at.isBefore(expiry));
+    return SecureVaultManifest(
+      lastUpdated: DateTime.now(),
+      channelId: -100982736412,
+      items: state,
+      deleted: _deleted,
+    );
   }
 
   Future<void> _persistCurrentState(enc.Key masterKey, [String? phone]) async {
     final effectivePhone = phone ?? _currentPhone;
+    _persistLedgerCache(effectivePhone);
+    _saveListToCloud(masterKey, effectivePhone);
+  }
+
+  bool _listChanged = false;
+  Future<void>? _listUpload;
+
+  /// Uploads the list in the background. Only one upload runs at a time, or an
+  /// older list could arrive last and count as the newest.
+  void _saveListToCloud(enc.Key masterKey, String? phone) {
+    _listChanged = true;
+    _listUpload ??= _uploadList(masterKey, phone).whenComplete(() => _listUpload = null);
+  }
+
+  Future<void> _uploadList(enc.Key masterKey, String? phone) async {
     try {
-      await _persistLedgerCache(effectivePhone);
-      final manifest = SecureVaultManifest(
-        lastUpdated: DateTime.now(),
-        channelId: -100982736412,
-        items: state,
-      );
-      await EncryptedVaultStorage.persistLedger(
-        ledgerJson: manifest.toJson(),
-        masterKey: masterKey,
-      );
-      // Mirror lightweight encrypted manifest to Telegram Vault channel in background
-      unawaited(_storageService.syncLedgerToTelegram(
-        manifest: manifest,
-        masterKey: masterKey,
-        userPhone: effectivePhone,
-      ));
+      while (_listChanged && phone == _currentPhone) {
+        _listChanged = false;
+        // Another device may have saved something since. Never overwrite it, and
+        // never write next to lists that this passphrase cannot open.
+        if (await _mergeCloudList(masterKey, phone) == _CloudMerge.locked) {
+          await forgetPassphrase(phone);
+          return;
+        }
+        _persistLedgerCache(phone);
+        final sent = await _storageService.syncLedgerToTelegram(
+          manifest: _currentList(),
+          masterKey: masterKey,
+          userPhone: phone,
+        );
+        if (!sent) return;
+      }
     } catch (_) {
-      // Non-blocking persistence
+      // Offline. The next refresh notices that the cloud is behind.
     }
   }
 
   Future<void> _persistWithActivePassphrase([String? phone]) async {
     final effectivePhone = phone ?? _currentPhone;
-    await _persistLedgerCache(effectivePhone);
+    _persistLedgerCache(effectivePhone);
     final pass = await getSavedPassphrase(effectivePhone);
     if (pass != null && pass.isNotEmpty) {
       final key = await _deriveMasterKey(pass, effectivePhone);
@@ -285,7 +401,7 @@ class DriveController extends StateNotifier<List<DriveItem>> {
   }) async {
     final result = await FilePicker.platform.pickFiles(
       allowMultiple: true,
-      withData: true,
+      withData: kIsWeb, // elsewhere the file is read piece by piece
     );
 
     if (result == null || result.files.isEmpty) return;
@@ -293,17 +409,31 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     await setVaultPassphrase(masterPassword, userPhone);
     final masterKey = await _deriveMasterKey(masterPassword, userPhone);
 
+    final failed = <String>[];
+    Object? firstError;
     for (final file in result.files) {
-      final bytes = await _readPickedFile(file);
-      if (bytes == null) continue;
-      await _uploadBytes(
-        fileName: file.name,
-        bytes: bytes,
-        localPath: _pathOf(file),
-        folderId: targetFolderId,
-        masterKey: masterKey,
-        userPhone: userPhone,
-      );
+      try {
+        await uploadSource(
+          await _sourceOf(file),
+          folderId: targetFolderId,
+          masterKey: masterKey,
+          userPhone: userPhone,
+        );
+      } on BridgeLoginRequired {
+        rethrow; // the others would fail the same way
+      } catch (e) {
+        failed.add(file.name);
+        firstError ??= e;
+      }
+    }
+    if (!kIsWeb && (_journal?.uploads.isEmpty ?? true)) {
+      // The picker leaves readable copies in the cache. Unfinished uploads need them.
+      try {
+        await FilePicker.platform.clearTemporaryFiles();
+      } catch (_) {}
+    }
+    if (failed.isNotEmpty) {
+      throw Exception("${failed.length} of ${result.files.length} not uploaded: ${failed.join(", ")} ($firstError)");
     }
   }
 
@@ -316,96 +446,65 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     final result = await FilePicker.platform.pickFiles(
       type: FileType.media,
       allowMultiple: false,
-      withData: true,
+      withData: kIsWeb, // elsewhere the file is read piece by piece
     );
     if (result == null || result.files.isEmpty) return;
-    final file = result.files.first;
-    final bytes = await _readPickedFile(file);
-    if (bytes == null) return;
-
     await setVaultPassphrase(masterPassword, userPhone);
-    await _uploadBytes(
-      fileName: file.name,
-      bytes: bytes,
-      localPath: _pathOf(file),
+    await uploadSource(
+      await _sourceOf(result.files.first),
       folderId: targetFolderId,
       masterKey: await _deriveMasterKey(masterPassword, userPhone),
       userPhone: userPhone,
     );
   }
 
-  // PlatformFile.path throws on the web
-  static String? _pathOf(PlatformFile file) => kIsWeb ? null : file.path;
-
-  /// Returns null if the file is empty or cannot be read.
-  Future<Uint8List?> _readPickedFile(PlatformFile file) async {
-    Uint8List bytes = file.bytes ?? Uint8List(0);
-
-    // On web/streaming or desktop if bytes were not directly attached:
-    if (bytes.isEmpty && file.readStream != null) {
-      try {
-        final builder = BytesBuilder();
-        await for (final chunk in file.readStream!) {
-          builder.add(chunk);
-        }
-        bytes = builder.toBytes();
-      } catch (_) {}
-    }
-
-    final path = _pathOf(file);
-    if (bytes.isEmpty && path != null) {
-      try {
-        bytes = await io.File(path).readAsBytes();
-      } catch (_) {}
-    }
-    return bytes.isEmpty ? null : bytes;
+  Future<UploadSource> _sourceOf(PlatformFile file) async {
+    final source = kIsWeb
+        ? MemorySource(name: file.name, bytes: file.bytes ?? Uint8List(0))
+        : await FileSource.open(file.path!, name: file.name);
+    if (source.length == 0) throw Exception("the file is empty");
+    return source;
   }
 
-  Future<void> _uploadBytes({
-    required String fileName,
-    required Uint8List bytes,
+  static const int _maxPictureForThumbnail = 60 * 1024 * 1024;
+  static const int _maxTextPreview = 100 * 1024;
+
+  /// Encrypts and uploads one file and adds it to the list.
+  Future<DriveItem> uploadSource(
+    UploadSource source, {
     required enc.Key masterKey,
-    String? localPath,
     String? folderId,
     String? userPhone,
+    bool showProgress = true,
   }) async {
-    final ext = fileName.contains('.') ? fileName.split('.').last.toLowerCase() : '';
-
-    _uploadNotifier.startUpload(fileName: fileName, totalBytes: bytes.length);
+    final ext = source.name.contains('.') ? source.name.split('.').last.toLowerCase() : '';
+    if (showProgress) _uploadNotifier.startUpload(fileName: source.name, totalBytes: source.length);
 
     Uint8List? thumbnailBytes;
-    if (['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v'].contains(ext)) {
-      _uploadNotifier.updateProgress(
-        progress: 0.15,
-        bytesTransferred: 0,
-        speed: "Generating...",
-        stage: "🎬 Extracting Real Video Thumbnail...",
-      );
-      try {
-        thumbnailBytes = await ThumbnailHelper.generateVideoThumbnail(bytes, ext, filePath: localPath);
-      } catch (_) {}
-    } else if (['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic'].contains(ext)) {
-      thumbnailBytes = bytes;
-    }
-
     String? previewText;
-    if (['txt', 'md', 'json', 'csv', 'dart', 'py', 'html', 'js', 'xml', 'log'].contains(ext)) {
+    if (['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v'].contains(ext)) {
+      final bytes = source is MemorySource ? source.bytes : Uint8List(0);
+      thumbnailBytes = await ThumbnailHelper.generateVideoThumbnail(bytes, ext, filePath: source.path);
+    } else if (['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic'].contains(ext) &&
+        source.length <= _maxPictureForThumbnail) {
+      thumbnailBytes = await ThumbnailHelper.imageThumbnail(await source.read(0, source.length));
+    } else if (['txt', 'md', 'json', 'csv', 'dart', 'py', 'html', 'js', 'xml', 'log'].contains(ext) &&
+        source.length <= _maxTextPreview) {
       try {
-        previewText = utf8.decode(bytes);
-      } catch (_) {}
+        previewText = utf8.decode(await source.read(0, source.length));
+      } on FormatException {
+        // Not UTF-8. The file can still be opened after downloading it.
+      }
     }
 
-    final fileHash = await IsolateCryptoWorker.computeSha256Checksum(bytes);
     final uploadedItem = await _storageService.uploadFile(
-      fileName: fileName,
-      fileBytes: bytes,
-      sha256: fileHash,
+      source: source,
       masterKey: masterKey,
       journal: await _openJournal(masterKey, userPhone),
       folderId: folderId,
-      localPath: localPath,
       userPhone: userPhone,
       onProgress: (progress, bytesUploaded, speed, stage) {
+        if (!showProgress) return;
         _uploadNotifier.updateProgress(
           progress: progress,
           bytesTransferred: bytesUploaded,
@@ -416,18 +515,38 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     );
 
     final newItem = uploadedItem.copyWith(
-      rawBytes: bytes,
       previewText: previewText,
-      sha256Checksum: fileHash,
       parentFolderId: folderId,
       thumbnailBytes: thumbnailBytes,
     );
 
     state = [newItem, ...state];
-    _uploadNotifier.completeUpload();
+    if (showProgress) _uploadNotifier.completeUpload();
 
     // Persist immediately under the current user's phone key
     await _persistCurrentState(masterKey, userPhone);
+    return newItem;
+  }
+
+  /// Uploads a file of the camera backup into a top-level folder, without
+  /// covering the screen with its progress.
+  Future<void> backUp(
+    UploadSource source, {
+    required String folderName,
+    required String passphrase,
+    String? userPhone,
+  }) async {
+    DriveItem? folder() => state
+        .where((i) => i.isFolder && i.name == folderName && i.parentFolderId == null)
+        .firstOrNull;
+    if (folder() == null) await createFolder(folderName);
+    await uploadSource(
+      source,
+      masterKey: await _deriveMasterKey(passphrase, userPhone),
+      folderId: folder()?.id,
+      userPhone: userPhone,
+      showProgress: false,
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -459,12 +578,10 @@ class DriveController extends StateNotifier<List<DriveItem>> {
       final upload = (await _openJournal(masterKey, userPhone))?.find(key);
       if (upload == null) throw Exception("This upload is no longer known. Please upload the file again.");
 
-      final bytes = await _readAgain(upload) ?? await _pickAgain(upload);
-      if (bytes == null) return;
-      await _uploadBytes(
-        fileName: upload.fileName,
-        bytes: bytes,
-        localPath: upload.localPath,
+      final source = await _readAgain(upload) ?? await _pickAgain(upload);
+      if (source == null) return;
+      await uploadSource(
+        source,
         folderId: state.any((i) => i.id == upload.folderId) ? upload.folderId : null,
         masterKey: masterKey,
         userPhone: userPhone,
@@ -474,31 +591,33 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     }
   }
 
-  Future<bool> _isSameFile(PendingUpload upload, Uint8List bytes) async =>
-      bytes.length == upload.totalBytes &&
-      await IsolateCryptoWorker.computeSha256Checksum(bytes) == upload.sha256;
+  Future<bool> _isSameFile(PendingUpload upload, UploadSource source) async =>
+      source.length == upload.totalBytes && await source.sha256() == upload.sha256;
 
-  Future<Uint8List?> _readAgain(PendingUpload upload) async {
+  Future<UploadSource?> _readAgain(PendingUpload upload) async {
     if (kIsWeb || upload.localPath == null) return null;
     try {
-      final bytes = await io.File(upload.localPath!).readAsBytes();
-      return await _isSameFile(upload, bytes) ? bytes : null;
+      final source = await FileSource.open(upload.localPath!, name: upload.fileName);
+      return await _isSameFile(upload, source) ? source : null;
     } catch (_) {
       return null;
     }
   }
 
-  Future<Uint8List?> _pickAgain(PendingUpload upload) async {
+  Future<UploadSource?> _pickAgain(PendingUpload upload) async {
     final result = await FilePicker.platform.pickFiles(
       dialogTitle: "Choose '${upload.fileName}' again to continue",
-      withData: true,
+      withData: kIsWeb,
     );
     if (result == null || result.files.isEmpty) return null;
-    final bytes = await _readPickedFile(result.files.first);
-    if (bytes == null || !await _isSameFile(upload, bytes)) {
+    final picked = await _sourceOf(result.files.first);
+    if (!await _isSameFile(upload, picked)) {
       throw Exception("This is not the same file as '${upload.fileName}', or it has changed since.");
     }
-    return bytes;
+    // It may have been renamed on the device meanwhile
+    return picked is MemorySource
+        ? MemorySource(name: upload.fileName, bytes: picked.bytes)
+        : await FileSource.open(picked.path!, name: upload.fileName);
   }
 
   Future<void> discardUpload(String key, {required String masterPassword, String? userPhone}) async {
@@ -530,15 +649,50 @@ class DriveController extends StateNotifier<List<DriveItem>> {
       userPhone: effectivePhone,
     );
 
-    // Cache downloaded bytes into in-memory state so subsequent views don't re-download
-    state = state.map((i) {
-      if (i.id == item.id) {
-        return i.copyWith(rawBytes: downloadedBytes);
-      }
-      return i;
-    }).toList();
-
+    _keepBytes(item.id, downloadedBytes);
     return downloadedBytes;
+  }
+
+  @visibleForTesting
+  int maxBytesInMemory = 64 * 1024 * 1024;
+  final Map<String, int> _inMemory = {}; // item ID -> size, oldest first
+
+  /// Keeps the files opened last, so opening them again is instant, without
+  /// filling the memory.
+  void _keepBytes(String id, Uint8List bytes) {
+    if (bytes.length > maxBytesInMemory) return;
+    _inMemory
+      ..remove(id)
+      ..[id] = bytes.length;
+    final dropped = <String>{};
+    while (_inMemory.values.fold<int>(0, (a, b) => a + b) > maxBytesInMemory) {
+      dropped.add(_inMemory.keys.first);
+      _inMemory.remove(_inMemory.keys.first);
+    }
+    state = [
+      for (final i in state)
+        i.id == id
+            ? i.copyWith(rawBytes: bytes)
+            : dropped.contains(i.id)
+                ? i.copyWith(dropBytes: true)
+                : i,
+    ];
+  }
+
+  /// Saves a file on the device without loading it into memory as a whole.
+  Future<SavedFile> saveToDevice(DriveItem item, {required String masterPassword, String? userPhone}) async {
+    final bytes = item.rawBytes;
+    if (bytes != null && bytes.isNotEmpty) return saveFile(item.name, Stream.value(bytes));
+    final effectivePhone = userPhone ?? _currentPhone;
+    return saveFile(
+      item.name,
+      _storageService.downloadParts(
+        item: item,
+        masterKey: await _deriveMasterKey(masterPassword, effectivePhone),
+        fallbackKeys: await _getLegacyFallbackKeys(),
+        userPhone: effectivePhone,
+      ),
+    );
   }
 
   void resetCircuitBreaker() => _storageService.resetCircuitBreaker();
@@ -653,8 +807,16 @@ class DriveController extends StateNotifier<List<DriveItem>> {
       if (!deleted) throw Exception("Telegram could not be reached. Nothing was removed from the list.");
     }
 
-    state = state.where((item) => !toRemoveIds.contains(item.id)).toList();
-    await _persistWithActivePassphrase(effectivePhone);
+    await _removeFromList(toRemoveIds, effectivePhone);
+  }
+
+  Future<void> _removeFromList(Set<String> ids, String? phone) async {
+    final now = DateTime.now();
+    for (final id in ids) {
+      _deleted[id] = now;
+    }
+    state = state.where((item) => !ids.contains(item.id)).toList();
+    await _persistWithActivePassphrase(phone);
   }
 
   /// Toggles Zero-Knowledge Public Share Link for a file
@@ -717,15 +879,16 @@ class DriveController extends StateNotifier<List<DriveItem>> {
   // Telegram sync
   // ---------------------------------------------------------------------------
 
-  /// Syncs files uploaded directly to Telegram Cloud channel/Saved Messages
+  /// Finds files other devices uploaded or deleted. Throws if Telegram cannot
+  /// be reached.
   Future<void> syncFromTelegram([String? phone]) async {
     final effectivePhone = phone ?? _currentPhone;
-    try {
-      final syncedItems = await _storageService.syncFiles(userPhone: effectivePhone);
-      if (syncedItems.isNotEmpty) {
-        state = mergeSyncedItems(state, syncedItems);
-        await _persistLedgerCache(effectivePhone);
-      }
-    } catch (_) {}
+    final scan = await _storageService.scanVault(userPhone: effectivePhone);
+    if (!mounted || effectivePhone != _currentPhone) return;
+    state = mergeSyncedItems(state, groupVaultMessages(scan.messages));
+    _persistLedgerCache(effectivePhone);
+
+    final gone = await _storageService.confirmDeleted(missingFiles(state, scan), userPhone: effectivePhone);
+    if (gone.isNotEmpty) await _removeFromList({for (final i in gone) i.id}, effectivePhone);
   }
 }

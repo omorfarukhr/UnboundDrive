@@ -14,7 +14,8 @@ device before they are uploaded, with a passphrase only you know.
 - Upload and download any file. Files over 50 MB are sent in 20 MB parts.
 - Interrupted uploads can be resumed, even after restarting the app. Only missing parts are sent again.
 - Folders, rename, move, search and filters for photos, videos and documents.
-- Preview for images, videos and text files.
+- Preview for images, videos, audio, PDF and text files.
+- Camera backup on Android: new photos and videos are uploaded while the app is open.
 - Public share links that open in any browser. The key is part of the link and is never sent to the server.
 - Your files and folders appear on every device where you log in and enter your passphrase.
 - Optional hardware: a [Raspberry Pi upload folder, an ESP32 camera and YubiKey unlock](embedded/README.md).
@@ -88,8 +89,11 @@ Telegram Desktop. Telegram may limit accounts that use the ID of another app.
 
 - **Bridge:** set `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` as environment variables before starting it.
   A `.env` file is not read.
-- **Android app:** replace the defaults in `lib/core/telegram/tdlib_native_backend.dart` and
-  `lib/features/auth/presentation/controllers/auth_controller.dart`.
+- **Android app:** pass them when building:
+
+  ```bash
+  flutter run --dart-define=TELEGRAM_API_ID=12345 --dart-define=TELEGRAM_API_HASH=0123456789abcdef
+  ```
 
 ### Share links from a phone or for other devices
 
@@ -102,8 +106,8 @@ python server/telegram_bridge.py --lan
 Then set the address of your PC, for example `http://192.168.1.20:8086`, in the app under
 **Settings > Public Share Relay URL**. The first time you share from a phone, the app asks for a Telegram login code.
 
-For links that work outside your home, the bridge has to be reachable from the internet. Put it behind a reverse
-proxy with HTTPS. If you host the web app somewhere else than on `localhost`, add its address to
+For links that work outside your home, the bridge has to be reachable from the internet. Use HTTPS then: put it behind
+a reverse proxy, or start it with `--tls-cert` and `--tls-key`. If you host the web app somewhere else than on `localhost`, add its address to
 `UNBOUND_ALLOWED_ORIGINS`.
 
 ## Security
@@ -111,7 +115,7 @@ proxy with HTTPS. If you host the web app somewhere else than on `localhost`, ad
 **What is protected.** File contents are encrypted with AES-256-CBC and authenticated with HMAC-SHA256 before they
 leave your device. The list of files and folders is stored in Telegram in the same way.
 
-**If you forget the passphrase, your files are lost.** Nobody can reset it.
+**If you forget the passphrase, your files are lost.** Nobody can reset it, and it cannot be changed later.
 
 What you should know before trusting it with something:
 
@@ -119,18 +123,17 @@ What you should know before trusting it with something:
   in the app does not change the name in Telegram.
 - **Use a long passphrase.** The key is derived with a function made for this project. It is called Argon2id in the
   code, but it is not the standard algorithm and it uses only about 128 KB of memory, so short passphrases can be guessed.
-- **The app keeps a readable copy** of the file list, including thumbnails and text previews, in its own storage on
-  your device.
 - **The bridge can access your whole Telegram account,** not only the vault. The `server/*.session` files are logins.
   Never share or commit them.
-- **The bridge speaks plain HTTP.** Use `--lan` only in a network you trust.
+- **The bridge speaks plain HTTP by default.** Use `--lan` without HTTPS only in a network you trust.
 
 ## Known limits
 
-- A file is loaded into memory completely, so very large files can fail on devices with little memory.
+- In a browser, a file is loaded into memory completely, so very large files can fail there. The Android app reads and
+  saves files piece by piece. Previews are limited to 150 MB.
 - Files up to 50 MB are sent in one piece and start over after an interruption.
-- Automatic background backup does not exist yet. The settings page only stores your preferences.
-- There is no preview for PDF and Office files, and audio files cannot be played in the app.
+- Camera backup pauses while the app is in the background and continues when it is opened again.
+- There is no preview for Office files.
 
 ## Project structure
 
@@ -151,6 +154,12 @@ Issues and pull requests are welcome. Please run the tests first. They use a fak
 pip install aiohttp telethon cryptography
 flutter test
 python -m unittest server/test_telegram_bridge.py embedded/test_gateway.py
+```
+
+With an Android phone or emulator connected, this checks the native parts:
+
+```bash
+flutter test integration_test/device_media_test.dart
 ```
 
 If you change the key derivation or the file format, existing files can become unreadable. The Python and Dart

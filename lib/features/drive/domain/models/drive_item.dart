@@ -88,6 +88,7 @@ class DriveItem {
     Uint8List? thumbnailBytes,
     String? telegramName,
     DateTime? modifiedAt,
+    bool dropBytes = false,
   }) {
     return DriveItem(
       id: id ?? this.id,
@@ -104,7 +105,7 @@ class DriveItem {
       isLinkActive: isLinkActive ?? this.isLinkActive,
       downloadCount: downloadCount ?? this.downloadCount,
       chunks: chunks ?? this.chunks,
-      rawBytes: rawBytes ?? this.rawBytes,
+      rawBytes: dropBytes ? null : rawBytes ?? this.rawBytes,
       previewText: previewText ?? this.previewText,
       parentFolderId: parentFolderId ?? this.parentFolderId,
       sha256Checksum: sha256Checksum ?? this.sha256Checksum,

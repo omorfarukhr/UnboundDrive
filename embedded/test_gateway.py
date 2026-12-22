@@ -34,10 +34,9 @@ class FakeTelegram:
         yield SimpleNamespace(id=-1001, is_channel=True, name=box.VAULT_TITLE)
 
     async def iter_messages(self, channel, search, limit):
-        for m in sorted(self.messages.values(), key=lambda m: -m.id):
-            if search in m.caption:
-                yield m
-                return
+        found = [m for m in sorted(self.messages.values(), key=lambda m: -m.id) if search in m.caption]
+        for m in found[:limit]:
+            yield m
 
     async def send_file(self, channel, file, caption, parse_mode="md", force_document=False):
         assert channel == -1001 and parse_mode is None and force_document
@@ -227,6 +226,13 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         await self.telegram.send_file(-1001, file, box.MANIFEST_TAG, None, True)
         self.assertIs(await vault.key_matches(KEY), True)
         self.assertIs(await vault.key_matches(bytes(32)), False)
+
+        # A device with a mistyped passphrase may have saved a newer list
+        file = io.BytesIO(box.seal(b"[]", bytes(32)))
+        file.name = "manifest"
+        await self.telegram.send_file(-1001, file, box.MANIFEST_TAG, None, True)
+        self.assertIs(await vault.key_matches(KEY), True)
+        self.assertIs(await vault.key_matches(bytes([1]) * 32), False)
 
     async def test_a_damaged_state_file_stops_the_gateway(self):
         self.state_file.write_text("{")

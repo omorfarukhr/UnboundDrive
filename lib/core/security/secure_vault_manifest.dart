@@ -21,17 +21,23 @@ class SecureVaultManifest {
   final int channelId;
   final List<DriveItem> items;
 
+  /// IDs of deleted files and folders and when that happened. Without it, a
+  /// device that still knows them would bring them back.
+  final Map<String, DateTime> deleted;
+
   const SecureVaultManifest({
     this.version = 1,
     required this.lastUpdated,
     required this.channelId,
     required this.items,
+    this.deleted = const {},
   });
 
   Map<String, dynamic> toJson({bool includeThumbnails = true}) => {
         "version": version,
         "lastUpdated": lastUpdated.toIso8601String(),
         "channelId": channelId,
+        "deleted": {for (final e in deleted.entries) e.key: e.value.toUtc().toIso8601String()},
         "items": items.map((i) => {
               "id": i.id,
               "name": i.name,
@@ -49,7 +55,7 @@ class SecureVaultManifest {
               if (i.telegramName != null) "telegramName": i.telegramName,
               if (i.modifiedAt != null) "modifiedAt": i.modifiedAt!.toUtc().toIso8601String(),
               "sha256Checksum": i.sha256Checksum,
-              "previewText": i.previewText,
+              "previewText": includeThumbnails ? i.previewText : null,
               "thumbnailBase64": includeThumbnails && i.thumbnailBytes != null ? base64Encode(i.thumbnailBytes!) : null,
               "chunks": i.chunks?.map((c) => c.toJson()).toList(),
             }).toList(),
@@ -96,12 +102,16 @@ class SecureVaultManifest {
       lastUpdated: DateTime.parse(data["lastUpdated"] as String),
       channelId: data["channelId"] as int,
       items: parsedItems,
+      deleted: {
+        for (final e in ((data["deleted"] as Map<String, dynamic>?) ?? const {}).entries)
+          e.key: DateTime.parse(e.value as String),
+      },
     );
   }
 
   /// Serializes the entire vault ledger into an encrypted binary envelope (.ubd)
-  /// for the cloud. Thumbnails stay on the device: for photos they are the full
-  /// image, which made the envelope too large to upload.
+  /// for the cloud. Thumbnails and text previews stay on the device, because the
+  /// list is uploaded again after every change.
   Uint8List exportEncryptedManifest(enc.Key masterKey) {
     final rawJson = jsonEncode(toJson(includeThumbnails: false));
     final rawBytes = Uint8List.fromList(utf8.encode(rawJson));

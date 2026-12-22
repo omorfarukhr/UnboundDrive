@@ -73,17 +73,60 @@ class VaultMessage {
   }
 }
 
+/// What a scan saw in one chat.
+class ChatScan {
+  final int chatId;
+
+  /// Every message seen, whether it is a vault file or not.
+  final Set<int> messageIds;
+
+  /// False if the scan stopped before the beginning of the chat.
+  final bool complete;
+
+  const ChatScan({required this.chatId, required this.messageIds, required this.complete});
+}
+
+class VaultScan {
+  final List<VaultMessage> messages;
+  final List<ChatScan> chats;
+
+  const VaultScan({this.messages = const [], this.chats = const []});
+}
+
+/// Files whose messages should have been in the scan but were not, so they were
+/// probably deleted elsewhere. Callers have to confirm that before acting on it.
+List<DriveItem> missingFiles(List<DriveItem> items, VaultScan scan) {
+  final chats = {for (final c in scan.chats) c.chatId: c};
+  bool isMissing(ChunkRecord part) {
+    final chat = chats[part.chatId];
+    if (chat == null || !chat.complete || chat.messageIds.isEmpty) return false;
+    final id = toServerMessageId(part.telegramMessageId);
+    // Newer than everything in the scan: uploaded while it was running
+    final newest = chat.messageIds.reduce((a, b) => a > b ? a : b);
+    return id <= newest && !chat.messageIds.contains(id);
+  }
+
+  return items.where((i) {
+    final parts = _locationsOf(i);
+    return parts.isNotEmpty && parts.every(isMissing);
+  }).toList();
+}
+
 class ParsedVaultMessage {
   final String name;
   final int partIndex;
   final int totalParts;
   final String? uploadId;
 
+  /// False for files put into the chat with a normal Telegram app.
+  final bool isEncrypted;
+
   const ParsedVaultMessage({
     required this.name,
     this.partIndex = 0,
     this.totalParts = 1,
     this.uploadId,
+    this.isEncrypted = true,
   });
 }
 
@@ -134,7 +177,7 @@ ParsedVaultMessage? parseVaultMessage(VaultMessage msg) {
   }
 
   if (name.isEmpty || name == "vault_ledger" || name.startsWith("Telegram_File_")) return null;
-  return ParsedVaultMessage(name: name);
+  return ParsedVaultMessage(name: name, isEncrypted: vault != null);
 }
 
 /// A gap this long between two parts means they came from different uploads.
@@ -143,10 +186,11 @@ const Duration _maxPartGap = Duration(hours: 6);
 class _UploadGroup {
   final String name;
   final int totalParts;
+  final bool isEncrypted;
   final Map<int, VaultMessage> parts = {};
   DateTime lastDate;
 
-  _UploadGroup(this.name, this.totalParts, this.lastDate);
+  _UploadGroup(this.name, this.totalParts, this.lastDate, {this.isEncrypted = true});
 
   bool get isComplete => parts.length == totalParts;
 }
@@ -171,7 +215,7 @@ List<DriveItem> groupVaultMessages(Iterable<VaultMessage> messages) {
     if (parsed == null) continue;
 
     if (parsed.totalParts == 1) {
-      groups.add(_UploadGroup(parsed.name, 1, msg.date)..parts[0] = msg);
+      groups.add(_UploadGroup(parsed.name, 1, msg.date, isEncrypted: parsed.isEncrypted)..parts[0] = msg);
       continue;
     }
 
@@ -216,7 +260,7 @@ DriveItem _toDriveItem(_UploadGroup group) {
     name: group.name,
     size: chunks.fold(0, (sum, c) => sum + c.byteLength),
     extension: group.name.contains(".") ? group.name.split(".").last.toLowerCase() : "",
-    isEncrypted: true,
+    isEncrypted: group.isEncrypted,
     uploadDate: group.lastDate,
     telegramMessageId: first.telegramMessageId,
     chunks: chunks,
@@ -298,6 +342,7 @@ DriveItem _updateFromSync(DriveItem existing, DriveItem synced) {
       for (final c in synced.chunks!) toServerMessageId(c.telegramMessageId): c.chatId,
     };
     return existing.copyWith(
+      isEncrypted: synced.isEncrypted,
       size: existing.size > 0 ? existing.size : synced.size,
       chunks: [
         for (final c in known)

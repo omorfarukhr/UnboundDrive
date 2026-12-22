@@ -3,8 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../app/theme/app_colors.dart';
 import '../../../../core/security/hardware_security_manager.dart';
 import '../../../../core/security/security_key.dart';
-import '../controllers/drive_controller.dart';
-import 'vault_passphrase_dialog.dart';
+import 'require_passphrase.dart';
 
 /// Shown while the app waits for the YubiKey.
 class SecurityKeyPrompt extends StatelessWidget {
@@ -78,22 +77,16 @@ class _SecurityKeyTileState extends ConsumerState<SecurityKeyTile> {
 
   Future<void> _toggle(bool enable) async {
     final messenger = ScaffoldMessenger.of(context);
-    final drive = ref.read(driveControllerProvider.notifier);
     try {
-      String? passphrase = await drive.getSavedPassphrase(widget.phone);
-      if (passphrase == null || passphrase.isEmpty) {
-        if (!mounted) return;
-        passphrase = await VaultPassphraseDialog.prompt(context, phone: widget.phone);
-        if (passphrase == null || passphrase.isEmpty) return;
-      }
+      final passphrase = await requirePassphrase(context, ref, phone: widget.phone);
+      if (passphrase == null) return;
       if (!enable) {
         await HardwareSecurityManager.removeSecurityKeyLock(widget.phone, passphrase);
       } else {
         if (!mounted) return;
-        final pass = passphrase;
         final locked = await SecurityKeyPrompt.run(
           context,
-          () => HardwareSecurityManager.lockWithSecurityKey(widget.phone, pass),
+          () => HardwareSecurityManager.lockWithSecurityKey(widget.phone, passphrase),
         );
         if (locked) {
           messenger.showSnackBar(const SnackBar(

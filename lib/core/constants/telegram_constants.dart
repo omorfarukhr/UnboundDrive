@@ -1,4 +1,10 @@
 class TelegramConstants {
+  /// Set your own with --dart-define, see README.md. The defaults belong to
+  /// Telegram Desktop.
+  static const int apiId = int.fromEnvironment("TELEGRAM_API_ID", defaultValue: 2040);
+  static const String apiHash =
+      String.fromEnvironment("TELEGRAM_API_HASH", defaultValue: "b18441a1ff607e10a989891a5462e627");
+
   // Vault Settings
   static const String defaultVaultChannelTitle = "UnboundDrive Vault (DO NOT DELETE)";
   static const String defaultVaultChannelAbout = 

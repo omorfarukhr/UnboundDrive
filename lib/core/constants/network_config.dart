@@ -5,19 +5,20 @@ class NetworkConfig {
   static const String _prefRelayUrl = "ubd_share_relay_origin";
   static String? _customOrigin;
 
-  /// Default bridge host:
-  /// On Web: localhost
-  /// On Android / Mobile: 192.168.10.42 (local LAN relay fallback)
-  static String get defaultBridgeHost {
-    if (kIsWeb) return "localhost";
-    return "192.168.10.42";
-  }
+  /// The bridge on the same computer for the web app. A phone has no default: its
+  /// owner has to enter the address once to use share links.
+  static const String _defaultOrigin = kIsWeb ? "http://localhost:8086" : "";
+
+  static bool get hasRelay => relayOrigin.isNotEmpty;
+
+  static const String missingRelayMessage =
+      "Share links need the bridge. Enter its address under Settings > Public Share Relay URL first.";
 
   static String get relayOrigin {
     if (_customOrigin != null && _customOrigin!.isNotEmpty) {
       return _customOrigin!;
     }
-    return "http://$defaultBridgeHost:8086";
+    return _defaultOrigin;
   }
 
   static Future<void> loadCustomRelayOrigin() async {

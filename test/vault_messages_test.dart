@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 import 'package:encrypt/encrypt.dart' as enc;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:unbounddrive/core/security/secure_vault_manifest.dart';
@@ -44,12 +45,12 @@ List<int> ids(DriveItem item) => item.chunks!.map((c) => c.telegramMessageId).to
 
 /// Records what the controller asks for instead of talking to Telegram.
 class FakeBackend extends HttpBridgeBackend {
-  List<DriveItem> remote = [];
+  List<VaultMessage> remote = [];
   List<VaultMessageRef> deleted = [];
   Map<int, Uint8List> stored = {};
 
   @override
-  Future<List<DriveItem>> syncFiles({String? userPhone}) async => remote;
+  Future<VaultScan> scanVault({String? userPhone}) async => VaultScan(messages: remote);
 
   @override
   Future<bool> deleteMessages({required List<VaultMessageRef> messages, String? userPhone}) async {
@@ -271,26 +272,27 @@ void main() {
   });
 
   group('Through the app', () {
-    setUp(() => SharedPreferences.setMockInitialValues({}));
+    setUp(() {
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+    });
     TestWidgetsFlutterBinding.ensureInitialized();
 
     test('delete names the exact chat and file of every part', () async {
       final backend = FakeBackend()
-        ..remote = groupVaultMessages([
+        ..remote = [
           msg(1, '#unbound_chunk v.mp4 [part 1/2] #uid_x1'),
           msg(900, '#unbound_chunk v.mp4 [part 2/2] #uid_x1', chat: saved, minute: 1),
           msg(2, '#unbound_vault other.pdf', minute: 2),
-        ]);
+        ];
       final container = ProviderContainer(overrides: [
         vaultStorageServiceProvider.overrideWithValue(VaultStorageService(backend: backend)),
       ]);
       addTearDown(container.dispose);
       final controller = container.read(driveControllerProvider.notifier);
-      await controller.syncFromTelegram('+100');
+      await controller.loadAccountFiles('+100');
       final target = container.read(driveControllerProvider).firstWhere((i) => i.name == 'v.mp4');
-      try {
-        await controller.deleteItem(target.id, userPhone: '+100');
-      } catch (_) {} // secure storage has no plugin in tests; runs after the delete
+      await controller.deleteItem(target.id, userPhone: '+100');
       expect(backend.deleted.map((r) => (r.chatId, r.messageId, r.fileName)),
           [(vault, 1, 'v.mp4'), (saved, 900, 'v.mp4')]);
       expect(container.read(driveControllerProvider).map((i) => i.name), ['other.pdf']);

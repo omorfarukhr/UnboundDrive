@@ -1,10 +1,9 @@
 import 'dart:io' as io;
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
-import 'package:open_filex/open_filex.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
 import '../../../../../app/theme/app_colors.dart';
+import '../../../../../core/platform/temporary_media.dart';
 
 Widget buildPlatformVideoPlayer({
   required String videoId,
@@ -47,7 +46,7 @@ class _NativeVideoPlayerWidgetState extends State<NativeVideoPlayerWidget> {
   bool _isInitialized = false;
   bool _hasError = false;
   String? _errorMessage;
-  String? _localTempPath;
+  TemporaryMedia? _media;
   bool _showControls = true;
 
   @override
@@ -59,13 +58,14 @@ class _NativeVideoPlayerWidgetState extends State<NativeVideoPlayerWidget> {
   Future<void> _initPlayer() async {
     try {
       if (widget.videoBytes != null && widget.videoBytes!.isNotEmpty) {
-        final tempDir = await getTemporaryDirectory();
-        final ext = widget.extension.isNotEmpty ? widget.extension : 'mp4';
-        final tempFile = io.File('${tempDir.path}/unbound_preview_${widget.videoId}.$ext');
-        await tempFile.writeAsBytes(widget.videoBytes!, flush: true);
-        _localTempPath = tempFile.path;
-
-        _controller = VideoPlayerController.file(tempFile);
+        final media = await TemporaryMedia.create(
+          widget.videoBytes!,
+          extension: widget.extension.isNotEmpty ? widget.extension : 'mp4',
+          mimeType: 'video/mp4',
+        );
+        if (!mounted) return await media.dispose();
+        _media = media;
+        _controller = VideoPlayerController.file(io.File(media.path!));
       } else if (widget.videoUrl != null && widget.videoUrl!.isNotEmpty) {
         if (widget.videoUrl!.startsWith('http://') || widget.videoUrl!.startsWith('https://')) {
           _controller = VideoPlayerController.networkUrl(Uri.parse(widget.videoUrl!));
@@ -97,18 +97,40 @@ class _NativeVideoPlayerWidgetState extends State<NativeVideoPlayerWidget> {
 
   @override
   void dispose() {
-    _controller?.dispose();
+    final controller = _controller;
+    final media = _media;
+    if (controller == null) {
+      media?.dispose();
+    } else {
+      controller.dispose().whenComplete(() => media?.dispose());
+    }
     super.dispose();
   }
 
-  void _openInExternalPlayer() {
-    if (_localTempPath != null && io.File(_localTempPath!).existsSync()) {
-      OpenFilex.open(_localTempPath!);
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("Preparing video file...")),
-      );
-    }
+  void _openFullscreen() {
+    final controller = _controller!;
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      fullscreenDialog: true,
+      builder: (context) => Scaffold(
+        backgroundColor: Colors.black,
+        appBar: AppBar(backgroundColor: Colors.black, title: Text(widget.fileName, overflow: TextOverflow.ellipsis)),
+        body: Column(
+          children: [
+            Expanded(
+              child: GestureDetector(
+                onTap: () => controller.value.isPlaying ? controller.pause() : controller.play(),
+                child: Center(
+                  child: AspectRatio(aspectRatio: controller.value.aspectRatio, child: VideoPlayer(controller)),
+                ),
+              ),
+            ),
+            SafeArea(
+              child: VideoProgressIndicator(controller, allowScrubbing: true, padding: const EdgeInsets.all(16)),
+            ),
+          ],
+        ),
+      ),
+    ));
   }
 
   String _formatDuration(Duration duration) {
@@ -136,7 +158,7 @@ class _NativeVideoPlayerWidgetState extends State<NativeVideoPlayerWidget> {
               const Icon(Icons.error_outline_rounded, color: Colors.amberAccent, size: 40),
               const SizedBox(height: 8),
               const Text(
-                "Native Codec Decoding Fallback",
+                "This video cannot be played here",
                 style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13),
               ),
               const SizedBox(height: 4),
@@ -158,16 +180,10 @@ class _NativeVideoPlayerWidgetState extends State<NativeVideoPlayerWidget> {
                   ),
                 ),
               const SizedBox(height: 12),
-              if (_localTempPath != null)
-                ElevatedButton.icon(
-                  onPressed: _openInExternalPlayer,
-                  icon: const Icon(Icons.open_in_new_rounded, size: 16),
-                  label: const Text("Open in Device Video Player"),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppColors.primary,
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                  ),
-                ),
+              const Text(
+                "Download it to open it in another player.",
+                style: TextStyle(color: AppColors.textMuted, fontSize: 12),
+              ),
             ],
           ),
         ),
@@ -240,22 +256,6 @@ class _NativeVideoPlayerWidgetState extends State<NativeVideoPlayerWidget> {
                   },
                 ),
               ),
-              // Top Overlay with external player option
-              Positioned(
-                top: 8,
-                right: 8,
-                child: Container(
-                  decoration: BoxDecoration(
-                    color: Colors.black54,
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: IconButton(
-                    icon: const Icon(Icons.open_in_new_rounded, color: Colors.white, size: 20),
-                    tooltip: "Open in External Video Player",
-                    onPressed: _openInExternalPlayer,
-                  ),
-                ),
-              ),
               // Bottom Progress Bar & Timers
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -302,7 +302,7 @@ class _NativeVideoPlayerWidgetState extends State<NativeVideoPlayerWidget> {
                               },
                             ),
                             InkWell(
-                              onTap: _openInExternalPlayer,
+                              onTap: _openFullscreen,
                               child: Container(
                                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                                 decoration: BoxDecoration(
@@ -313,7 +313,7 @@ class _NativeVideoPlayerWidgetState extends State<NativeVideoPlayerWidget> {
                                   children: [
                                     Icon(Icons.fullscreen_rounded, size: 14, color: AppColors.primaryLight),
                                     SizedBox(width: 4),
-                                    Text("Full Player", style: TextStyle(color: AppColors.primaryLight, fontSize: 10, fontWeight: FontWeight.bold)),
+                                    Text("Full screen", style: TextStyle(color: AppColors.primaryLight, fontSize: 10, fontWeight: FontWeight.bold)),
                                   ],
                                 ),
                               ),

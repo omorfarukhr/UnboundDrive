@@ -12,12 +12,17 @@ import java.io.FileOutputStream
 class MainActivity : FlutterActivity() {
     private val CHANNEL = "app.unbounddrive/video_thumbnail"
     private var securityKey: SecurityKeyChannel? = null
+    private var media: MediaChannel? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
         securityKey = SecurityKeyChannel(this).also {
             MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SecurityKeyChannel.NAME).setMethodCallHandler(it)
+        }
+
+        media = MediaChannel(this).also {
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, MediaChannel.NAME).setMethodCallHandler(it)
         }
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
@@ -45,7 +50,14 @@ class MainActivity : FlutterActivity() {
 
                             if (bitmap != null) {
                                 val stream = ByteArrayOutputStream()
-                                bitmap.compress(Bitmap.CompressFormat.JPEG, 85, stream)
+                                // A 4K frame would be megabytes for a picture the size of a stamp
+                                val scale = minOf(1f, 320f / bitmap.width)
+                                Bitmap.createScaledBitmap(
+                                    bitmap,
+                                    (bitmap.width * scale).toInt().coerceAtLeast(1),
+                                    (bitmap.height * scale).toInt().coerceAtLeast(1),
+                                    true,
+                                ).compress(Bitmap.CompressFormat.JPEG, 85, stream)
                                 val byteArray = stream.toByteArray()
                                 runOnUiThread { result.success(byteArray) }
                             } else {
@@ -68,6 +80,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         securityKey?.stop()
+        media?.close()
         super.onDestroy()
     }
 }

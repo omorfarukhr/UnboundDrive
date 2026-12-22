@@ -95,7 +95,7 @@ class FakeAuthBackend extends HttpBridgeBackend {
       const AuthState(status: AuthStatus.authenticated, phoneNumber: phone);
 
   @override
-  Future<List<DriveItem>> syncFiles({String? userPhone}) async => const [];
+  Future<VaultScan> scanVault({String? userPhone}) async => const VaultScan();
 }
 
 void main() {
@@ -105,7 +105,7 @@ void main() {
   setUp(() async {
     SharedPreferences.setMockInitialValues({'ubd_session_active': true, 'ubd_phone': phone});
     FlutterSecureStorage.setMockInitialValues({});
-    await NetworkConfig.setCustomRelayOrigin(null);
+    await NetworkConfig.setCustomRelayOrigin('http://relay.example');
     bridge = FakeBridge();
   });
 
@@ -139,7 +139,7 @@ void main() {
             .then((_) {}, onError: (_) {});
         await backend.downloadChunk(
             message: const VaultMessageRef(messageId: 1, chatId: 1, fileName: 'a'), userPhone: phone);
-        await backend.syncFiles(userPhone: phone);
+        await backend.scanVault(userPhone: phone);
         await backend.deleteMessages(
             messages: const [VaultMessageRef(messageId: 1, chatId: 1, fileName: 'a')], userPhone: phone);
         await backend.syncManifest(manifestEnvelope: Uint8List(1), userPhone: phone);
@@ -159,7 +159,7 @@ void main() {
       final backend = HttpBridgeBackend();
       final expired = expectLater(backend.sessionExpired, emits(anything));
       await bridge
-          .run(() => expectLater(backend.syncFiles(userPhone: phone), throwsA(isA<BridgeLoginRequired>())));
+          .run(() => expectLater(backend.scanVault(userPhone: phone), throwsA(isA<BridgeLoginRequired>())));
       await expired;
       expect(await BridgeSession.exists(phone), isFalse);
       expect(await TelegramAuthService(backend: backend).hasActiveSession(), isFalse);

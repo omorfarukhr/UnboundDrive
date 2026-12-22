@@ -56,10 +56,11 @@ both sides check the same values.
 
 ## Uploading
 
-1. The file is read into memory and split if it is larger than 50 MB.
+1. The file is read piece by piece. It is split if it is larger than 50 MB.
 2. Two to six workers encrypt and send the parts in parallel. The number follows the measured speed.
 3. After each part, `UploadJournal` saves the progress in an encrypted file on the device.
-4. The new file is added to the list, and the list is uploaded again.
+4. The new file is added to the list, and the list is uploaded again. Before that, the list in Telegram is read and
+   merged, so changes of other devices are kept. The last five lists stay in the channel.
 
 A failed part is tried three times. After that the upload stops and is shown in the Transfer Center with **Resume**
 and **Discard**. Resuming compares the checksum of the file, asks Telegram which parts still exist and sends the
@@ -77,6 +78,8 @@ Encryption runs in background isolates. Browsers do not support them, so on the 
   the same name can exist side by side.
 - Renaming and moving only changes the encrypted list. `DriveItem.storedName` is the name used in Telegram.
 - If two devices changed the same item, the one with the newer `modifiedAt` wins.
+- Deleted items are remembered in the list for 180 days, or a device that still knows them would bring them back.
+- Files whose messages are gone from Telegram are removed from the list, but only after asking for each of them again.
 
 ## Rules that prevent data loss
 
@@ -89,6 +92,8 @@ These were real bugs once. Please keep them in mind:
   converts them in `TdlibNativeBackend`.
 - **Never report success without a message ID from Telegram.**
 - **Never run a login on an account's active client.** Telethon accepts any code on a client that is already logged in.
+- **Never write a list next to ones the passphrase cannot open.** A mistyped passphrase once replaced all folders.
+- **"Not found" and "not reachable" are different.** Only the first one means that something was deleted.
 - **A failed decryption is an error.** Do not fall back to returning the encrypted bytes.
 
 ## Bridge

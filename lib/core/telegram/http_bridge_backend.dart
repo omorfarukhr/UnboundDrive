@@ -5,7 +5,6 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../features/auth/domain/models/auth_state.dart';
-import '../../features/drive/domain/models/drive_item.dart';
 import '../constants/network_config.dart';
 import '../constants/telegram_constants.dart';
 import '../transfers/resumable_transfer_manager.dart';
@@ -306,7 +305,7 @@ class HttpBridgeBackend implements TelegramVaultBackend {
   }
 
   @override
-  Future<List<DriveItem>> syncFiles({String? userPhone}) async {
+  Future<VaultScan> scanVault({String? userPhone}) async {
     // The bridge scans the whole vault, not just the latest messages
     final response = await _send(
       userPhone,
@@ -314,7 +313,9 @@ class HttpBridgeBackend implements TelegramVaultBackend {
           .get(Uri.parse("${NetworkConfig.driveUrl}/sync"), headers: auth)
           .timeout(const Duration(seconds: 60)),
     );
-    if (response.statusCode != 200) return const [];
+    if (response.statusCode != 200) {
+      throw Exception("Could not read the vault: HTTP ${response.statusCode}");
+    }
 
     final data = jsonDecode(response.body);
     final messages = <VaultMessage>[];
@@ -332,7 +333,17 @@ class HttpBridgeBackend implements TelegramVaultBackend {
         date: DateTime.tryParse(m["date"]?.toString() ?? "")?.toLocal() ?? DateTime.now(),
       ));
     }
-    return groupVaultMessages(messages);
+    return VaultScan(
+      messages: messages,
+      chats: [
+        for (final c in (data["chats"] as List<dynamic>?) ?? const [])
+          ChatScan(
+            chatId: (c["chat_id"] as num).toInt(),
+            messageIds: {for (final id in c["message_ids"] as List<dynamic>) (id as num).toInt()},
+            complete: c["complete"] as bool,
+          ),
+      ],
+    );
   }
 
   static String _encodeRefs(List<VaultMessageRef> messages) => jsonEncode({
@@ -406,20 +417,17 @@ class HttpBridgeBackend implements TelegramVaultBackend {
   }
 
   @override
-  Future<Uint8List?> fetchManifest({String? userPhone}) async {
-    try {
-      final response = await _send(
-        userPhone,
-        (auth) => http
-            .get(Uri.parse("${NetworkConfig.driveUrl}/get_manifest"), headers: auth)
-            .timeout(const Duration(seconds: 25)),
-      );
-      if (response.statusCode == 200 && response.bodyBytes.isNotEmpty) {
-        return response.bodyBytes;
-      }
-      return null;
-    } catch (_) {
-      return null;
+  Future<Uint8List?> fetchManifest({int skip = 0, String? userPhone}) async {
+    final response = await _send(
+      userPhone,
+      (auth) => http
+          .get(Uri.parse("${NetworkConfig.driveUrl}/get_manifest?skip=$skip"), headers: auth)
+          .timeout(const Duration(seconds: 25)),
+    );
+    if (response.statusCode == 404) return null;
+    if (response.statusCode != 200) {
+      throw Exception("Could not read the file list: HTTP ${response.statusCode}");
     }
+    return response.bodyBytes;
   }
 }

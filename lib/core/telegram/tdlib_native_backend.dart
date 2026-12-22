@@ -6,7 +6,6 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tdlib/td_runtime.dart' as td;
 import '../../features/auth/domain/models/auth_state.dart';
-import '../../features/drive/domain/models/drive_item.dart';
 import '../constants/telegram_constants.dart';
 import '../transfers/resumable_transfer_manager.dart';
 import 'http_bridge_backend.dart';
@@ -32,8 +31,11 @@ class TdlibNativeBackend implements TelegramVaultBackend {
   static const String _keyTelegramUserId = "ubd_telegram_user_id";
   static const String _keyVaultChannelId = "ubd_vault_channel_id";
 
-  static const int _defaultApiId = 2040;
-  static const String _defaultApiHash = "b18441a1ff607e10a989891a5462e627";
+  static const int _defaultApiId = TelegramConstants.apiId;
+  static const String _defaultApiHash = TelegramConstants.apiHash;
+
+  static const String _manifestTag = "#unbound_manifest_v1";
+  static const int _keptManifests = 5;
 
   td.TdRuntime? _runtime;
   td.TdClient? _client;
@@ -409,6 +411,7 @@ class TdlibNativeBackend implements TelegramVaultBackend {
       await _secureStorage.write(key: TelegramConstants.keyVaultChannelId, value: quickChatId.toString());
     }
     await _secureStorage.write(key: TelegramConstants.keySessionToken, value: "tdlib_$phone");
+    unawaited(_trimStorage(client));
 
     return AuthState(
       status: AuthStatus.authenticated,
@@ -419,6 +422,23 @@ class TdlibNativeBackend implements TelegramVaultBackend {
       username: username,
       telegramUserId: me.id.toString(),
     );
+  }
+
+  /// Older versions never removed downloaded files from TDLib's own folder.
+  Future<void> _trimStorage(td.TdClient client) async {
+    try {
+      await client.invoke(const td.OptimizeStorage(
+        size: 50 * 1024 * 1024,
+        ttl: -1,
+        count: -1,
+        immunityDelay: 3600,
+        fileTypes: [],
+        chatIds: [],
+        excludeChatIds: [],
+        returnDeletedFileStatistics: false,
+        chatLimit: 0,
+      ));
+    } catch (_) {}
   }
 
   Future<List<int>> _findAllVaultInChatIds(td.TdClient client, List<int> chatIds) async {
@@ -741,8 +761,8 @@ class TdlibNativeBackend implements TelegramVaultBackend {
     );
   }
 
-  /// Finds the message [ref] points at. The same message ID can exist in
-  /// several chats, see [VaultMessage.matches].
+  /// Finds the message [ref] points at, or null if it does not exist. The same
+  /// message ID can exist in several chats, see [VaultMessage.matches].
   Future<td.Message?> _findVaultMessage(td.TdClient client, VaultMessageRef ref) async {
     for (final chatId in _candidateChatIds()) {
       if (ref.chatId != null && ref.chatId != chatId) continue;
@@ -751,7 +771,10 @@ class TdlibNativeBackend implements TelegramVaultBackend {
           td.GetMessage(chatId: chatId, messageId: toTdlibMessageId(ref.messageId)),
         );
         if (_toVaultMessage(msg)?.matches(ref) ?? false) return msg;
-      } catch (_) {}
+      } on td.TdException catch (e) {
+        // Anything else, such as a lost connection, says nothing about the message
+        if (e.code != 404 && e.code != 400) rethrow;
+      }
     }
     return null;
   }
@@ -772,36 +795,23 @@ class TdlibNativeBackend implements TelegramVaultBackend {
       throw Exception("Message ${message.messageId} has no downloadable media.");
     }
 
-    final downloaded = await client.invoke(
-      td.DownloadFile(
-        fileId: fileObj.id,
-        priority: 32,
-        offset: 0,
-        limit: 0,
-        synchronous: true,
-      ),
-      timeout: const Duration(minutes: 10),
-    );
-
-    if (!downloaded.local.isDownloadingCompleted || downloaded.local.path.isEmpty) {
-      throw Exception("TDLib download did not finish for file ${fileObj.id}");
-    }
-
-    return await io.File(downloaded.local.path).readAsBytes();
+    return _downloadFile(client, fileObj);
   }
 
   @override
-  Future<List<DriveItem>> syncFiles({String? userPhone}) async {
+  Future<VaultScan> scanVault({String? userPhone}) async {
     final client = await _getReadyClient(userPhone);
     final messages = <VaultMessage>[];
+    final chats = <ChatScan>[];
 
     for (final chatId in _candidateChatIds()) {
       // The vault must be read in full or multi-part files look incomplete.
       // Saved Messages can hold years of unrelated chat, so only its recent part.
       final maxMessages = chatId == _savedMessagesChatId ? 500 : 5000;
       int fromMsgId = 0;
-      int seenCount = 0;
-      while (seenCount < maxMessages) {
+      final seenIds = <int>{};
+      bool complete = false;
+      while (seenIds.length < maxMessages) {
         td.Messages history;
         try {
           history = await client
@@ -816,15 +826,17 @@ class TdlibNativeBackend implements TelegramVaultBackend {
         } catch (_) {
           break;
         }
-        if (history.messages.isEmpty) break;
-        final nextFromId = history.messages.last.id;
-        if (nextFromId == fromMsgId) break;
-        fromMsgId = nextFromId;
-        seenCount += history.messages.length;
+        if (history.messages.isEmpty || history.messages.last.id == fromMsgId) {
+          complete = true;
+          break;
+        }
+        fromMsgId = history.messages.last.id;
+        seenIds.addAll(history.messages.where((m) => m.sendingState == null).map((m) => toServerMessageId(m.id)));
         messages.addAll(history.messages.map(_toVaultMessage).nonNulls);
       }
+      chats.add(ChatScan(chatId: chatId, messageIds: seenIds, complete: complete));
     }
-    return groupVaultMessages(messages);
+    return VaultScan(messages: messages, chats: chats);
   }
 
   @override
@@ -859,6 +871,27 @@ class TdlibNativeBackend implements TelegramVaultBackend {
     }
   }
 
+  /// The latest file lists of all vault channels, newest first.
+  Future<List<td.Message>> _manifestMessages(td.TdClient client) async {
+    final found = <td.Message>[];
+    for (final chatId in _candidateChatIds()) {
+      final result = await client
+          .invoke(td.SearchChatMessages(
+            chatId: chatId,
+            query: _manifestTag,
+            fromMessageId: 0,
+            offset: 0,
+            limit: 20,
+          ))
+          .timeout(const Duration(seconds: 20));
+      found.addAll(result.messages.where((m) {
+        final content = m.content;
+        return content is td.MessageDocument && content.caption.text.trim() == _manifestTag;
+      }));
+    }
+    return found..sort((a, b) => b.date != a.date ? b.date.compareTo(a.date) : b.id.compareTo(a.id));
+  }
+
   @override
   Future<bool> syncManifest({required Uint8List manifestEnvelope, String? userPhone}) async {
     try {
@@ -871,64 +904,56 @@ class TdlibNativeBackend implements TelegramVaultBackend {
       await tempFile.writeAsBytes(manifestEnvelope, flush: true);
 
       try {
-        final finalId = await _sendDocumentWithProgress(
+        await _sendDocumentWithProgress(
           client: client,
           chatId: chatId,
           filePath: tempFile.path,
-          caption: "#unbound_manifest_v1",
+          caption: _manifestTag,
           totalBytes: manifestEnvelope.length,
         );
-        try {
-          await client.invoke(td.PinChatMessage(
-            chatId: chatId,
-            messageId: finalId,
-            disableNotification: true,
-            onlyForSelf: false,
-          ));
-        } catch (_) {}
-        return true;
       } finally {
         try {
           if (await tempFile.exists()) await tempFile.delete();
         } catch (_) {}
       }
+      try {
+        // Every change adds a list, so old ones would pile up in the channel
+        final old = (await _manifestMessages(client)).where((m) => m.chatId == chatId).skip(_keptManifests);
+        if (old.isNotEmpty) {
+          await client.invoke(td.DeleteMessages(
+            chatId: chatId,
+            messageIds: [for (final m in old) m.id],
+            revoke: true,
+          ));
+        }
+      } catch (_) {}
+      return true;
     } catch (_) {
       return false;
     }
   }
 
   @override
-  Future<Uint8List?> fetchManifest({String? userPhone}) async {
-    try {
-      final client = await _getReadyClient(userPhone);
-      final chatId = _vaultChatId ?? _savedMessagesChatId;
-      if (chatId == null) return null;
+  Future<Uint8List?> fetchManifest({int skip = 0, String? userPhone}) async {
+    final client = await _getReadyClient(userPhone);
+    final message = (await _manifestMessages(client)).elementAtOrNull(skip);
+    if (message == null) return null;
+    return _downloadFile(client, _extractFileFromMessage(message)!);
+  }
 
-      final found = await client.invoke(td.SearchChatMessages(
-        chatId: chatId,
-        query: "#unbound_manifest_v1",
-        fromMessageId: 0,
-        offset: 0,
-        limit: 5,
-      ));
-      if (found.messages.isEmpty) return null;
-
-      final fileObj = _extractFileFromMessage(found.messages.first);
-      if (fileObj == null) return null;
-
-      final downloaded = await client.invoke(td.DownloadFile(
-        fileId: fileObj.id,
-        priority: 32,
-        offset: 0,
-        limit: 0,
-        synchronous: true,
-      ));
-      if (!downloaded.local.isDownloadingCompleted || downloaded.local.path.isEmpty) {
-        return null;
-      }
-      return await io.File(downloaded.local.path).readAsBytes();
-    } catch (_) {
-      return null;
+  /// Reads a file and removes TDLib's copy, which would stay on the phone forever.
+  Future<Uint8List> _downloadFile(td.TdClient client, td.File file) async {
+    final downloaded = await client.invoke(
+      td.DownloadFile(fileId: file.id, priority: 32, offset: 0, limit: 0, synchronous: true),
+      timeout: const Duration(minutes: 10),
+    );
+    if (!downloaded.local.isDownloadingCompleted || downloaded.local.path.isEmpty) {
+      throw Exception("The download from Telegram did not finish.");
     }
+    final bytes = await io.File(downloaded.local.path).readAsBytes();
+    try {
+      await client.invoke(td.DeleteFile(fileId: file.id));
+    } catch (_) {}
+    return bytes;
   }
 }

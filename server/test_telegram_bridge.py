@@ -62,8 +62,8 @@ class FakeTelegram:
         for dialog in dialogs[:limit]:
             yield dialog
 
-    async def iter_messages(self, chat, limit=None, wait_time=None):
-        found = [m for m in self.box(chat).values() if m.chat_id == chat]
+    async def iter_messages(self, chat, limit=None, wait_time=None, search=None):
+        found = [m for m in self.box(chat).values() if m.chat_id == chat and (search or "") in m.message]
         for msg in sorted(found, key=lambda m: -m.id)[:limit]:
             yield msg
 
@@ -253,6 +253,37 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.alice.other_dialogs = 300
         self.assertEqual(await bridge.ensure_vault_channel(self.alice), VAULT)
 
+    async def test_sync_reports_every_message_so_deletions_are_noticed(self):
+        self.alice.add(message(VAULT, 1, "#unbound_vault a.pdf"))
+        self.alice.add(message(VAULT, 2, "a voice note", "note.ogg"))
+        for i in range(1, 502):
+            self.alice.add(message(111, i, "chat"))
+        body = await (await self.http.get("/api/drive/sync", headers=self.auth())).json()
+        vault, saved = body["chats"]
+        self.assertEqual((vault["chat_id"], sorted(vault["message_ids"]), vault["complete"]), (VAULT, [1, 2], True))
+        self.assertEqual((saved["chat_id"], saved["complete"]), (111, False))
+
+    async def test_a_failed_lookup_is_not_reported_as_deleted(self):
+        async def broken(chat, ids):
+            raise ConnectionError("offline")
+        self.alice.get_messages = broken
+        ref = {"message_id": 1, "chat_id": VAULT, "file_name": "a.pdf"}
+        response = await self.http.post("/api/drive/exists", headers=self.auth(), json={"messages": [ref]})
+        self.assertEqual(response.status, 500)
+
+    async def test_file_lists_are_kept_for_a_while_but_do_not_pile_up(self):
+        self.alice.add(message(VAULT, 1, "#unbound_vault a.pdf"))
+        self.alice.add(message(VAULT, 2, "my notes about #unbound_manifest_v1"))
+        for i in range(8):
+            response = await self.http.post("/api/drive/sync_manifest", headers=self.auth(), data=f"list {i}".encode())
+            self.assertEqual(response.status, 200)
+        read = []
+        for skip in range(6):
+            response = await self.http.get("/api/drive/get_manifest", headers=self.auth(), params={"skip": str(skip)})
+            read.append((await response.read()).decode() if response.status == 200 else response.status)
+        self.assertEqual(read, ["list 7", "list 6", "list 5", "list 4", "list 3", 404])
+        self.assertLessEqual({1, 2}, set(self.alice.channels[VAULT]))
+
     # --- access control ---
 
     async def test_every_private_route_needs_a_token(self):
@@ -289,6 +320,19 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bridge.TokenStore(path).phone_for(self.token["+1"]), "+1")
         with open(path, encoding="utf-8") as f:
             self.assertNotIn(self.token["+1"], f.read())
+
+    async def test_tokens_expire_when_they_are_not_used(self):
+        def used(days_ago):
+            entry = bridge.tokens._tokens[bridge.tokens._hash(self.token["+1"])]
+            entry["last_used"] = (datetime.date.today() - datetime.timedelta(days=days_ago)).isoformat()
+        used(bridge.TOKEN_IDLE_DAYS)
+        self.assertEqual((await self.http.get("/api/auth/me", headers=self.auth())).status, 200)
+        used(1)  # using it counts from today again
+        self.assertEqual((await self.http.get("/api/auth/me", headers=self.auth())).status, 200)
+        self.assertEqual(bridge.TokenStore(bridge.tokens.path)._load()[bridge.tokens._hash(self.token["+1"])]["last_used"],
+                         datetime.date.today().isoformat())
+        used(bridge.TOKEN_IDLE_DAYS + 1)
+        self.assertEqual((await self.http.get("/api/auth/me", headers=self.auth())).status, 401)
 
     async def test_only_known_pages_may_call_the_bridge(self):
         for origin, status in (("http://localhost:8085", 200), ("http://127.0.0.1:5000", 200),

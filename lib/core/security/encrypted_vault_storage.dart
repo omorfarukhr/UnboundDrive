@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'dart:io' as io;
-import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:encrypt/encrypt.dart' as enc;
 import 'package:path_provider/path_provider.dart';
@@ -115,33 +114,6 @@ class EncryptedVaultStorage {
     );
 
     return decrypted;
-  }
-
-  /// Writes the complete Vault Ledger (Micro-Database) to sandboxed encrypted storage
-  static Future<void> persistLedger({
-    required Map<String, dynamic> ledgerJson,
-    required enc.Key masterKey,
-  }) async {
-    final jsonBytes = Uint8List.fromList(utf8.encode(jsonEncode(ledgerJson)));
-    await saveEncryptedFile(
-      fileName: _ledgerFileName,
-      payload: jsonBytes,
-      masterKey: masterKey,
-    );
-  }
-
-  /// Loads and verifies the complete Vault Ledger
-  static Future<Map<String, dynamic>?> loadLedger({
-    required enc.Key masterKey,
-  }) async {
-    final bytes = await readEncryptedFile(
-      fileName: _ledgerFileName,
-      masterKey: masterKey,
-    );
-    if (bytes == null) return null;
-
-    final jsonStr = utf8.decode(bytes);
-    return jsonDecode(jsonStr) as Map<String, dynamic>;
   }
 
   /// Secure Wipe of all local vault caches (Emergency Lockdown / Sign Out)

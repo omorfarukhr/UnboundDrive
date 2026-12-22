@@ -1,3 +1,4 @@
+// ignore_for_file: avoid_web_libraries_in_flutter, deprecated_member_use
 import 'dart:async';
 import 'dart:convert';
 import 'dart:html' as html;
@@ -51,7 +52,7 @@ Future<Uint8List?> generateVideoThumbnailPlatform(Uint8List videoBytes, String e
     }
 
     video.onLoadedMetadata.listen((_) {
-      final duration = video.duration ?? 0;
+      final duration = video.duration;
       final target = duration > 1.0 ? 0.8 : (duration > 0.1 ? duration / 2 : 0.05);
       video.currentTime = target;
     });
@@ -62,7 +63,7 @@ Future<Uint8List?> generateVideoThumbnailPlatform(Uint8List videoBytes, String e
 
     video.onCanPlay.listen((_) {
       if (video.currentTime == 0) {
-        final duration = video.duration ?? 0;
+        final duration = video.duration;
         video.currentTime = duration > 1.0 ? 0.8 : 0.05;
       }
     });

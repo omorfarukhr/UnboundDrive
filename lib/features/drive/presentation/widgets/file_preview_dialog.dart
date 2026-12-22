@@ -3,23 +3,29 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../app/theme/app_colors.dart';
-import '../../../../core/utils/file_download_helper.dart';
 import '../../../../core/utils/file_utils.dart';
 import '../../../auth/presentation/controllers/auth_controller.dart';
 import '../../domain/models/drive_item.dart';
 import '../controllers/drive_controller.dart';
+import 'audio_player.dart';
+import 'pdf_view.dart';
+import 'require_passphrase.dart';
 import 'vault_passphrase_dialog.dart';
 import 'video_player/real_video_player.dart';
+
+enum _Preview { image, video, audio, pdf, text, tooLarge, none }
 
 class FilePreviewDialog extends ConsumerStatefulWidget {
   final DriveItem item;
   final VoidCallback? onShare;
+  final VoidCallback? onDownload;
   final VoidCallback? onDelete;
 
   const FilePreviewDialog({
     super.key,
     required this.item,
     this.onShare,
+    this.onDownload,
     this.onDelete,
   });
 
@@ -28,16 +34,34 @@ class FilePreviewDialog extends ConsumerStatefulWidget {
 }
 
 class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
-  bool _isPlaying = false;
   Uint8List? _loadedBytes;
   bool _isLoadingContent = false;
   String? _contentError;
+
+  /// Previews are held in memory.
+  static const int _maxPreviewSize = 150 * 1024 * 1024;
+
+  late final _Preview _preview = _previewFor(widget.item);
+
+  static _Preview _previewFor(DriveItem item) {
+    final kind = switch (item.extension.toLowerCase()) {
+      "jpg" || "jpeg" || "png" || "gif" || "webp" || "heic" => _Preview.image,
+      "mp4" || "mov" || "mkv" || "webm" || "avi" || "m4v" => _Preview.video,
+      "mp3" || "wav" || "m4a" || "aac" || "flac" || "ogg" => _Preview.audio,
+      "pdf" => _Preview.pdf,
+      "txt" || "md" || "json" || "csv" || "log" || "xml" || "html" || "js" || "py" || "dart" => _Preview.text,
+      _ => _Preview.none,
+    };
+    return kind != _Preview.none && item.size > _maxPreviewSize ? _Preview.tooLarge : kind;
+  }
 
   @override
   void initState() {
     super.initState();
     _loadedBytes = widget.item.rawBytes;
-    if (_loadedBytes == null || _loadedBytes!.isEmpty) {
+    // Do not download a whole archive just to show its name
+    final needsContent = _preview != _Preview.none && _preview != _Preview.tooLarge;
+    if (needsContent && (_loadedBytes == null || _loadedBytes!.isEmpty)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _fetchFileContent();
       });
@@ -50,25 +74,28 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
     final auth = ref.read(authControllerProvider);
     driveCtrl.resetCircuitBreaker();
 
-    String? pass = forcePrompt ? null : await driveCtrl.getSavedPassphrase(auth.phoneNumber);
-    if (pass == null || pass.isEmpty) {
-      if (!mounted) return;
-      pass = await VaultPassphraseDialog.prompt(
-        context,
-        phone: auth.phoneNumber,
-        title: "Unlock Vault to Preview",
-        subtitle: "Enter your Vault Passphrase to decrypt ${widget.item.name}.",
-      );
-      if (pass == null || pass.isEmpty) {
-        if (mounted) {
-          setState(() {
-            _isLoadingContent = false;
-            _contentError = "Vault Passphrase required to decrypt this file.";
-          });
-        }
-        return;
+    // Older versions accepted mistyped passphrases. For a file encrypted with one,
+    // another passphrase can be tried here. It is used for this file only.
+    final pass = forcePrompt
+        ? await VaultPassphraseDialog.prompt(
+            context,
+            title: "Try another passphrase",
+            subtitle: "${widget.item.name} was encrypted with a different passphrase. "
+                "It is only used for this file and not saved.",
+          )
+        : await requirePassphrase(
+            context,
+            ref,
+            subtitle: "Enter your Vault Passphrase to decrypt ${widget.item.name}.",
+          );
+    if (pass == null) {
+      if (mounted) {
+        setState(() {
+          _isLoadingContent = false;
+          _contentError ??= "Vault Passphrase required to decrypt this file.";
+        });
       }
-      await driveCtrl.setVaultPassphrase(pass, auth.phoneNumber);
+      return;
     }
 
     if (!mounted) return;
@@ -94,7 +121,7 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
       if (mounted) {
         String msg = e.toString();
         if (msg.contains("Decryption failed")) {
-          msg = "Wrong Vault Passphrase or encrypted on another key. Tap Retry to enter another passphrase.";
+          msg = "This file was encrypted with another Passphrase. Tap Retry to try one for this file.";
         } else if (msg.contains("404") || msg.contains("not found")) {
           msg = "This file was not found on Telegram Cloud (the upload may not have finished). Please re-upload this file.";
         } else if (msg.contains("CircuitBreakerOpenException")) {
@@ -111,11 +138,6 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
   @override
   Widget build(BuildContext context) {
     final item = widget.item;
-    final ext = item.extension.toLowerCase();
-    final isImage = ["jpg", "jpeg", "png", "gif", "webp", "heic"].contains(ext);
-    final isVideo = ["mp4", "mov", "mkv", "webm", "avi"].contains(ext);
-    final isAudio = ["mp3", "wav", "m4a", "aac", "flac"].contains(ext);
-    final isDoc = ["pdf", "txt", "md", "doc", "docx", "json", "csv"].contains(ext);
 
     return Dialog(
       backgroundColor: AppColors.darkSurface,
@@ -208,12 +230,12 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
                           borderRadius: BorderRadius.circular(16),
                           border: Border.all(color: AppColors.darkBorder),
                         ),
-                        child: _buildPreviewContent(isImage, isVideo, isAudio, isDoc),
+                        child: _buildPreviewContent(),
                       ),
                     ),
                     const SizedBox(height: 16),
 
-                    // Technical Vault Integrity Metadata
+                    // Details
                     Container(
                       padding: const EdgeInsets.all(14),
                       decoration: BoxDecoration(
@@ -224,34 +246,32 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const Row(
+                          Row(
                             children: [
-                              Icon(Icons.shield_rounded, color: AppColors.accent, size: 16),
-                              SizedBox(width: 8),
-                              Text(
-                                "Zero-Knowledge Encryption Verified",
-                                style: TextStyle(
-                                  color: AppColors.textLight,
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 13,
+                              Icon(
+                                item.isEncrypted ? Icons.lock_rounded : Icons.lock_open_rounded,
+                                color: item.isEncrypted ? AppColors.accent : Colors.amber,
+                                size: 16,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  item.isEncrypted
+                                      ? "Encrypted with your passphrase"
+                                      : "Not encrypted: added with a normal Telegram app",
+                                  style: const TextStyle(
+                                    color: AppColors.textLight,
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 13,
+                                  ),
                                 ),
                               ),
                             ],
                           ),
                           const SizedBox(height: 8),
-                          _buildMetaRow("Cipher", "AES-256-GCM (Hardware Salted EtM)"),
-                          _buildMetaRow("Storage Layer", "Telegram MTProto Private Vault"),
-                          if (item.chunks != null && item.chunks!.isNotEmpty)
-                            _buildMetaRow("Vault Blocks", "${item.chunks!.length} Telegram chunk(s)"),
-                          if (item.sha256Checksum != null)
-                            _buildMetaRow(
-                              "SHA-256 Hash",
-                              "${item.sha256Checksum!.substring(0, 16)}...",
-                            ),
-                          _buildMetaRow(
-                            "Status",
-                            _isLoadingContent ? "Downloading..." : "Verified & Authentic",
-                          ),
+                          _buildMetaRow("Size", FileUtils.formatBytes(item.size)),
+                          _buildMetaRow("Uploaded", item.uploadDate.toLocal().toString().substring(0, 16)),
+                          if ((item.chunks?.length ?? 0) > 1) _buildMetaRow("Stored in", "${item.chunks!.length} parts"),
                         ],
                       ),
                     ),
@@ -292,7 +312,10 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
                         padding: const EdgeInsets.symmetric(vertical: 14),
                         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                       ),
-                      onPressed: () => _handleRealDownload(context),
+                      onPressed: () {
+                        Navigator.of(context).pop();
+                        widget.onDownload?.call();
+                      },
                       icon: const Icon(Icons.download_rounded, size: 18),
                       label: const Text("Download"),
                     ),
@@ -306,7 +329,7 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
     );
   }
 
-  Widget _buildPreviewContent(bool isImage, bool isVideo, bool isAudio, bool isDoc) {
+  Widget _buildPreviewContent() {
     if (_isLoadingContent) {
       return Container(
         height: 260,
@@ -322,12 +345,12 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
               ),
               const SizedBox(height: 16),
               const Text(
-                "Fetching & Decrypting from Telegram...",
+                "Downloading and decrypting...",
                 style: TextStyle(color: AppColors.textLight, fontSize: 13, fontWeight: FontWeight.w600),
               ),
               const SizedBox(height: 6),
               Text(
-                "${FileUtils.formatBytes(widget.item.size)} • Real Vault Stream",
+                FileUtils.formatBytes(widget.item.size),
                 style: const TextStyle(color: AppColors.textMuted, fontSize: 11),
               ),
             ],
@@ -373,7 +396,7 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
 
     final bytes = _loadedBytes;
 
-    if (isImage) {
+    if (_preview == _Preview.image) {
       if (bytes != null && bytes.isNotEmpty) {
         return InteractiveViewer(
           maxScale: 4.0,
@@ -393,65 +416,24 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
           ),
         );
       }
-    } else if (isVideo) {
+    } else if (_preview == _Preview.video) {
       return RealVideoPlayerWidget(
         videoId: widget.item.id,
         videoBytes: bytes,
         fileName: widget.item.name,
         extension: widget.item.extension,
       );
-    } else if (isAudio) {
-      return Container(
-        height: 220,
-        padding: const EdgeInsets.all(20),
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            colors: [
-              Colors.deepPurple.shade900.withValues(alpha: 0.4),
-              AppColors.darkCard,
-            ],
-          ),
-        ),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            const CircleAvatar(
-              radius: 32,
-              backgroundColor: AppColors.primary,
-              child: Icon(Icons.music_note_rounded, color: Colors.white, size: 36),
-            ),
-            const SizedBox(height: 12),
-            Text(
-              widget.item.name,
-              style: const TextStyle(color: AppColors.textLight, fontWeight: FontWeight.bold),
-              maxLines: 1,
-            ),
-            const SizedBox(height: 4),
-            Text("${FileUtils.formatBytes(widget.item.size)} Lossless Audio", style: const TextStyle(color: AppColors.textMuted, fontSize: 11)),
-            const SizedBox(height: 12),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                IconButton(
-                  iconSize: 42,
-                  icon: Icon(
-                    _isPlaying ? Icons.pause_circle_filled : Icons.play_circle_filled,
-                    color: AppColors.accent,
-                  ),
-                  onPressed: () => setState(() => _isPlaying = !_isPlaying),
-                ),
-              ],
-            ),
-          ],
-        ),
-      );
-    } else if (isDoc) {
+    } else if (_preview == _Preview.audio && bytes != null) {
+      return AudioPlayer(bytes: bytes, name: widget.item.name, extension: widget.item.extension);
+    } else if (_preview == _Preview.pdf && bytes != null) {
+      return PdfView(bytes: bytes);
+    } else if (_preview == _Preview.text) {
       String docText = "";
       if (bytes != null && bytes.isNotEmpty) {
         try {
           docText = utf8.decode(bytes);
         } catch (_) {
-          docText = widget.item.previewText ?? "[Binary Document: ${FileUtils.formatBytes(bytes.length)} — Tap Download to open locally]";
+          docText = widget.item.previewText ?? "This file is not plain text. Download it to open it in another app.";
         }
       } else {
         docText = widget.item.previewText ?? "[Document not loaded yet — tap Retry or Download]";
@@ -515,7 +497,9 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
               ),
               const SizedBox(height: 4),
               Text(
-                "${FileUtils.formatBytes(widget.item.size)} • Encrypted Vault Storage",
+                _preview == _Preview.tooLarge
+                    ? "${FileUtils.formatBytes(widget.item.size)} is too large for a preview. Download it instead."
+                    : "${FileUtils.formatBytes(widget.item.size)}. No preview for this type of file.",
                 style: const TextStyle(color: AppColors.textMuted, fontSize: 12),
               ),
             ],
@@ -543,79 +527,5 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
         ],
       ),
     );
-  }
-
-  Future<void> _handleRealDownload(BuildContext context) async {
-    final item = widget.item;
-    final driveCtrl = ref.read(driveControllerProvider.notifier);
-    final auth = ref.read(authControllerProvider);
-
-    Uint8List? bytes = _loadedBytes ?? item.rawBytes;
-    if (bytes == null || bytes.isEmpty) {
-      String? pass = await driveCtrl.getSavedPassphrase(auth.phoneNumber);
-      if (pass == null || pass.isEmpty) {
-        if (!context.mounted) return;
-        pass = await VaultPassphraseDialog.prompt(
-          context,
-          phone: auth.phoneNumber,
-          title: "Unlock Vault to Download",
-          subtitle: "Enter your Vault Passphrase to decrypt ${item.name}.",
-        );
-        if (pass == null || pass.isEmpty) return;
-        await driveCtrl.setVaultPassphrase(pass, auth.phoneNumber);
-      }
-
-      if (!context.mounted) return;
-      Navigator.of(context).pop();
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Row(
-            children: [
-              const SizedBox(
-                width: 16,
-                height: 16,
-                child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
-              ),
-              const SizedBox(width: 12),
-              Text("Saving ${item.name} to downloads..."),
-            ],
-          ),
-          backgroundColor: AppColors.primary,
-          duration: const Duration(seconds: 4),
-        ),
-      );
-
-      try {
-        bytes = await driveCtrl.downloadItem(
-          item,
-          masterPassword: pass,
-          userPhone: auth.phoneNumber,
-        );
-      } catch (e) {
-        if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text("Download failed: $e"), backgroundColor: AppColors.error),
-          );
-        }
-        return;
-      }
-    } else {
-      Navigator.of(context).pop();
-    }
-
-    await FileDownloadHelper.downloadFile(
-      bytes: bytes,
-      fileName: item.name,
-    );
-
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text("✓ Download complete: ${item.name}"),
-          backgroundColor: AppColors.success,
-        ),
-      );
-    }
   }
 }

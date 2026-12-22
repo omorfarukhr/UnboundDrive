@@ -4,7 +4,7 @@ import '../../../../app/theme/app_colors.dart';
 import '../../../../core/utils/file_utils.dart';
 import '../../../auth/presentation/controllers/auth_controller.dart';
 import '../../../drive/presentation/controllers/drive_controller.dart';
-import '../../../drive/presentation/widgets/vault_passphrase_dialog.dart';
+import '../../../drive/presentation/widgets/require_passphrase.dart';
 import '../../data/active_upload_notifier.dart';
 import '../../data/transfer_manager.dart';
 import '../../domain/models/transfer_item.dart';
@@ -86,13 +86,8 @@ class TransferCenterScreen extends ConsumerWidget {
     final phone = ref.read(authControllerProvider).phoneNumber;
     final messenger = ScaffoldMessenger.of(context);
     try {
-      String? passphrase = await drive.getSavedPassphrase(phone);
-      if (passphrase == null || passphrase.isEmpty) {
-        if (!context.mounted) return;
-        passphrase = await VaultPassphraseDialog.prompt(context, phone: phone);
-        if (passphrase == null || passphrase.isEmpty) return;
-        await drive.setVaultPassphrase(passphrase, phone);
-      }
+      final passphrase = await requirePassphrase(context, ref);
+      if (passphrase == null) return;
       await action(drive, passphrase, phone);
     } catch (e) {
       ref.read(activeUploadProvider.notifier).dismiss();

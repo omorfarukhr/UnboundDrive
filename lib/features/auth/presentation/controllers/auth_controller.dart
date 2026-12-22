@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../../core/constants/telegram_constants.dart';
 import '../../data/telegram_auth_service.dart';
 import '../../domain/models/auth_state.dart';
 
@@ -45,15 +46,13 @@ class AuthController extends StateNotifier<AuthState> {
 
   Future<void> sendCode({
     required String phoneNumber,
-    String apiId = "2040", // Fallback default official test client ID
-    String apiHash = "b18441a1ff607e10a989891a5462e627",
   }) async {
     state = state.copyWith(status: AuthStatus.codeSending, errorMessage: null);
     try {
       final result = await _authService.sendVerificationCode(
         phoneNumber: phoneNumber,
-        apiId: apiId,
-        apiHash: apiHash,
+        apiId: TelegramConstants.apiId.toString(),
+        apiHash: TelegramConstants.apiHash,
       );
       state = result;
     } catch (e) {
