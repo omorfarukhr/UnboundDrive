@@ -76,15 +76,17 @@ class Vault:
 
     async def key_matches(self, key: bytes):
         """True or False if the vault tells, None if there is nothing to compare with yet."""
-        async for msg in self.client.iter_messages(self.channel, search=MANIFEST_TAG, limit=1):
+        result = None
+        # Like the app: the newest list may come from a device with a mistyped passphrase
+        async for msg in self.client.iter_messages(self.channel, search=MANIFEST_TAG, limit=5):
             buffer = io.BytesIO()
             await self.client.download_media(msg, file=buffer)
             try:
                 unseal(buffer.getvalue(), key)
                 return True
             except ValueError:
-                return False
-        return None
+                result = False
+        return result
 
     async def send(self, name: str, envelope: bytes, index: int, total: int, upload_id: str) -> int:
         caption = f"#unbound_vault {name}"
