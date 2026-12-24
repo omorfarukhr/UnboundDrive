@@ -125,6 +125,7 @@ class _VaultPassphraseDialogState extends State<VaultPassphraseDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
+      scrollable: true, // the keyboard takes half of the screen
       backgroundColor: AppColors.darkCard,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(20),
@@ -155,6 +156,7 @@ class _VaultPassphraseDialogState extends State<VaultPassphraseDialog> {
             controller: _passController,
             obscureText: _obscure,
             autofocus: true,
+            textInputAction: widget.isSetup ? TextInputAction.next : TextInputAction.done,
             style: const TextStyle(color: AppColors.textLight),
             onSubmitted: (_) {
               if (!widget.isSetup) _submit();
@@ -210,7 +212,7 @@ class _VaultPassphraseDialogState extends State<VaultPassphraseDialog> {
           onPressed: _checking ? null : _submit,
           child: _checking
               ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-              : Text(widget.isSetup ? "Save Passphrase" : "Unlock"),
+              : Text(widget.isSetup ? "Save" : "Unlock"),
         ),
       ],
     );

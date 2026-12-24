@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:unbounddrive/core/telegram/http_bridge_backend.dart';
+import 'package:unbounddrive/core/telegram/telegram_backend.dart';
 import 'package:unbounddrive/core/telegram/vault_messages.dart';
 import 'package:unbounddrive/core/transfers/resumable_transfer_manager.dart';
 import 'package:unbounddrive/core/transfers/sealed_part.dart';
@@ -14,6 +15,8 @@ class FakeVault extends HttpBridgeBackend {
   final messages = <int, (VaultMessage, Uint8List)>{};
   final manifests = <Uint8List>[];
   bool offline = false;
+  @override
+  TelegramLink link = const TelegramLink();
   int _nextId = 1;
   int uploads = 0;
 

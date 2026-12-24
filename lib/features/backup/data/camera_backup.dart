@@ -65,8 +65,8 @@ class BackupStatus {
       );
 }
 
-/// Uploads new camera pictures while the app is open. Android stops apps in the
-/// background, so it continues the next time the app is opened.
+/// Uploads new camera pictures. It starts when the app is opened and goes on in the
+/// background while its notification is shown.
 class CameraBackup extends StateNotifier<BackupStatus> {
   static const String folderName = "Camera backup";
 

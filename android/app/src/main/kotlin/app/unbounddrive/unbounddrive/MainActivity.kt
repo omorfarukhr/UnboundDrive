@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -14,6 +15,8 @@ class MainActivity : FlutterActivity() {
     private var securityKey: SecurityKeyChannel? = null
     private var media: MediaChannel? = null
     private var crypto: CryptoChannel? = null
+    private var network: NetworkChannel? = null
+    private var uploads: UploadChannel? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -28,6 +31,15 @@ class MainActivity : FlutterActivity() {
 
         crypto = CryptoChannel().also {
             MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CryptoChannel.NAME).setMethodCallHandler(it)
+        }
+
+        network = NetworkChannel(applicationContext).also {
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, NetworkChannel.TRAFFIC).setMethodCallHandler(it)
+            EventChannel(flutterEngine.dartExecutor.binaryMessenger, NetworkChannel.CHANGES).setStreamHandler(it)
+        }
+
+        uploads = UploadChannel(applicationContext).also {
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, UploadChannel.NAME).setMethodCallHandler(it)
         }
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
@@ -87,6 +99,8 @@ class MainActivity : FlutterActivity() {
         securityKey?.stop()
         media?.close()
         crypto?.close()
+        network?.close()
+        uploads?.close()
         super.onDestroy()
     }
 }

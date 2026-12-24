@@ -7,8 +7,20 @@ import 'telegram_backend_stub.dart'
     if (dart.library.html) 'http_bridge_backend.dart' as impl;
 import 'vault_messages.dart';
 
+/// How the connection to Telegram is doing.
+class TelegramLink {
+  final bool isConnected;
+
+  /// What leaves the device per second. Null if that is not known.
+  final double? bytesPerSecond;
+
+  const TelegramLink({this.isConnected = true, this.bytesPerSecond});
+}
+
 abstract class TelegramVaultBackend {
   bool get isNativeTdlib;
+
+  TelegramLink get link;
 
   /// Fires when the login stopped being valid and the user has to log in again.
   Stream<void> get sessionExpired;

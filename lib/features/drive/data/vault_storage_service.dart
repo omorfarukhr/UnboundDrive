@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 import 'dart:typed_data';
 import 'package:encrypt/encrypt.dart' as enc;
 import 'package:http/http.dart' as http;
@@ -63,17 +64,12 @@ class VaultStorageService {
     UploadJournal? journal,
     String? folderId,
     String? userPhone,
-    void Function(double progress, int bytesUploaded, String speed, String stage)? onProgress,
   }) async {
     final fileName = source.name;
-    final sha256 = await source.sha256();
     final transferId = "tx_${DateTime.now().millisecondsSinceEpoch}_${fileName.hashCode}";
     final totalSize = source.length;
     final fileExt = fileName.contains('.') ? fileName.split('.').last : '';
     final chunkSize = totalSize <= singlePartLimit ? totalSize : partSize;
-    final journalKey = PendingUpload.keyFor(fileName, chunkSize, sha256);
-
-    _transferManager?.removeResumable(journalKey);
 
     _transferManager?.addTransfer(
       TransferItem(
@@ -82,14 +78,18 @@ class VaultStorageService {
         totalBytes: totalSize,
         type: TransferType.upload,
         status: TransferStatus.inProgress,
-        speed: "",
+        stage: "Preparing",
         isEncrypted: true,
         createdAt: DateTime.now(),
-        resumeKey: journal == null ? null : journalKey,
       ),
     );
 
     try {
+      final sha256 = await source.sha256();
+      final journalKey = PendingUpload.keyFor(fileName, chunkSize, sha256);
+      _transferManager?.removeResumable(journalKey);
+      if (journal != null) _transferManager?.setResumeKey(transferId, journalKey);
+
       final totalChunks = (totalSize / chunkSize).ceil();
 
       final earlier = journal?.find(journalKey);
@@ -110,7 +110,13 @@ class VaultStorageService {
       final waiting = pending.completed.isEmpty
           ? "Encrypting"
           : "Resuming: ${pending.completed.length} of $totalChunks parts are already uploaded";
-      onProgress?.call(pending.progress, pending.completedBytes, "", waiting);
+      _transferManager?.updateProgress(
+        id: transferId,
+        bytesTransferred: pending.completedBytes,
+        progress: min(pending.progress, 0.99),
+        speed: "",
+        stage: waiting,
+      );
 
       final keyBytes = Uint8List.fromList(masterKey.bytes);
       final chunkRecords = await _resumableManager.executeResumableUpload(
@@ -130,17 +136,23 @@ class VaultStorageService {
           onProgress: (sentBytes, partBytes) => onSent(partBytes > 0 ? sentBytes / partBytes : 0),
         ),
         onProgress: (now) {
+          final link = _backend.link;
+          final leaving = link.bytesPerSecond;
           _transferManager?.updateProgress(
             id: transferId,
             bytesTransferred: now.bytes,
             progress: now.fraction,
-            speed: now.speed,
+            // Over a slow connection it takes minutes until Telegram confirms the first piece
+            speed: now.speed.isEmpty && leaving != null && now.stage == UploadStage.sending
+                ? formatSpeed(leaving)
+                : now.speed,
+            stage: switch (now.stage) {
+              UploadStage.encrypting => waiting,
+              _ when !link.isConnected => "Waiting for a connection to Telegram",
+              UploadStage.sending => "Uploading to Telegram",
+              UploadStage.confirming => "Waiting for Telegram to confirm",
+            },
           );
-          onProgress?.call(now.fraction, now.bytes, now.speed, switch (now.stage) {
-            UploadStage.encrypting => waiting,
-            UploadStage.sending => "Uploading to Telegram",
-            UploadStage.confirming => "Waiting for Telegram to confirm",
-          });
         },
       );
 
@@ -166,7 +178,7 @@ class VaultStorageService {
 
       return newItem;
     } catch (e) {
-      _transferManager?.failTransfer(transferId, e.toString());
+      _transferManager?.failTransfer(transferId, e);
       rethrow;
     }
   }

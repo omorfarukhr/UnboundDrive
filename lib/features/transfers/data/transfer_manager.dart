@@ -23,11 +23,17 @@ class TransferManager extends StateNotifier<List<TransferItem>> {
     state = state.where((i) => !(i.canResume && i.resumeKey == key)).toList();
   }
 
+  /// From now on the upload can continue after an interruption.
+  void setResumeKey(String id, String key) {
+    state = [for (final i in state) i.id == id ? i.copyWith(resumeKey: key) : i];
+  }
+
   void updateProgress({
     required String id,
     required int bytesTransferred,
     required double progress,
     required String speed,
+    String? stage,
   }) {
     state = state.map((item) {
       if (item.id == id) {
@@ -35,6 +41,7 @@ class TransferManager extends StateNotifier<List<TransferItem>> {
           bytesTransferred: bytesTransferred,
           progress: progress,
           speed: speed,
+          stage: stage,
           status: progress >= 1.0 ? TransferStatus.completed : TransferStatus.inProgress,
         );
       }
@@ -48,20 +55,26 @@ class TransferManager extends StateNotifier<List<TransferItem>> {
         return item.copyWith(
           progress: 1.0,
           status: TransferStatus.completed,
-          speed: "Done",
+          bytesTransferred: item.totalBytes,
+          speed: "",
+          stage: "",
         );
       }
       return item;
     }).toList();
   }
 
-  void failTransfer(String id, String error) {
+  /// An error without the name of its class.
+  static String explain(Object error) => "$error".replaceFirst(RegExp(r'^(\w*Exception|Bad state): '), '');
+
+  void failTransfer(String id, Object error) {
     state = state.map((item) {
       if (item.id == id) {
         return item.copyWith(
           status: TransferStatus.failed,
-          errorMessage: error,
-          speed: "0 KB/s",
+          errorMessage: explain(error),
+          speed: "",
+          stage: "",
         );
       }
       return item;

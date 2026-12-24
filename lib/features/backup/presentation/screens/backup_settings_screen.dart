@@ -4,6 +4,7 @@ import '../../../../app/theme/app_colors.dart';
 import '../../../../core/platform/device_media.dart';
 import '../../../auth/presentation/controllers/auth_controller.dart';
 import '../../../drive/presentation/widgets/require_passphrase.dart';
+import '../../../transfers/data/upload_notification.dart';
 import '../../data/camera_backup.dart';
 
 class BackupSettingsScreen extends ConsumerWidget {
@@ -20,6 +21,7 @@ class BackupSettingsScreen extends ConsumerWidget {
       ));
       return;
     }
+    await ref.read(uploadNotificationProvider).askPermission();
     if (!context.mounted) return;
     final includeExisting = await showDialog<bool>(
       context: context,
@@ -96,8 +98,8 @@ class BackupSettingsScreen extends ConsumerWidget {
                 const Padding(
                   padding: EdgeInsets.fromLTRB(12, 8, 12, 16),
                   child: Text(
-                    "New pictures are encrypted and uploaded to the folder '${CameraBackup.folderName}' while the app is "
-                    "open. Android pauses it in the background, and it continues when you open the app again.",
+                    "New pictures are encrypted and uploaded to the folder '${CameraBackup.folderName}' each time you "
+                    "open the app. You can use other apps meanwhile. The notification bar shows the progress.",
                     style: TextStyle(color: AppColors.textMuted, fontSize: 12, height: 1.4),
                   ),
                 ),

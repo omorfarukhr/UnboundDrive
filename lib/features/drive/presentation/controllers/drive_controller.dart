@@ -15,7 +15,6 @@ import '../../../../core/transfers/resumable_transfer_manager.dart';
 import '../../../../core/transfers/upload_journal.dart';
 import '../../../../core/transfers/upload_source.dart';
 import '../../../../core/utils/thumbnail/thumbnail_helper.dart';
-import '../../../transfers/data/active_upload_notifier.dart';
 import '../../../transfers/data/transfer_manager.dart';
 import '../../data/vault_storage_service.dart';
 import '../../domain/models/drive_item.dart';
@@ -27,15 +26,13 @@ final vaultStorageServiceProvider = Provider<VaultStorageService>((ref) {
 
 final driveControllerProvider = StateNotifierProvider<DriveController, List<DriveItem>>((ref) {
   final service = ref.watch(vaultStorageServiceProvider);
-  final uploadNotifier = ref.watch(activeUploadProvider.notifier);
-  return DriveController(service, uploadNotifier);
+  return DriveController(service);
 });
 
 enum _CloudMerge { upToDate, cloudIsBehind, locked }
 
 class DriveController extends StateNotifier<List<DriveItem>> {
   final VaultStorageService _storageService;
-  final ActiveUploadNotifier _uploadNotifier;
 
   /// The phone number of the currently logged-in user. Used as the namespace
   /// key for all persistence operations so that different accounts never
@@ -46,8 +43,7 @@ class DriveController extends StateNotifier<List<DriveItem>> {
   /// Deleted files and folders, so other devices do not bring them back.
   Map<String, DateTime> _deleted = {};
 
-  DriveController(this._storageService, this._uploadNotifier)
-      : super(const []);
+  DriveController(this._storageService) : super(const []);
 
   // ---------------------------------------------------------------------------
   // Account lifecycle & Vault Passphrase
@@ -475,44 +471,17 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     required enc.Key masterKey,
     String? folderId,
     String? userPhone,
-    bool showProgress = true,
   }) async {
-    final ext = source.name.contains('.') ? source.name.split('.').last.toLowerCase() : '';
-    if (showProgress) _uploadNotifier.startUpload(fileName: source.name, totalBytes: source.length);
-
-    Uint8List? thumbnailBytes;
-    String? previewText;
-    if (['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v'].contains(ext)) {
-      final bytes = source is MemorySource ? source.bytes : Uint8List(0);
-      thumbnailBytes = await ThumbnailHelper.generateVideoThumbnail(bytes, ext, filePath: source.path);
-    } else if (['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic'].contains(ext) &&
-        source.length <= _maxPictureForThumbnail) {
-      thumbnailBytes = await ThumbnailHelper.imageThumbnail(await source.read(0, source.length));
-    } else if (['txt', 'md', 'json', 'csv', 'dart', 'py', 'html', 'js', 'xml', 'log'].contains(ext) &&
-        source.length <= _maxTextPreview) {
-      try {
-        previewText = utf8.decode(await source.read(0, source.length));
-      } on FormatException {
-        // Not UTF-8. The file can still be opened after downloading it.
-      }
-    }
-
+    // Made while the file is on its way, so the upload starts and shows at once
+    final previews = _previewsOf(source);
     final uploadedItem = await _storageService.uploadFile(
       source: source,
       masterKey: masterKey,
       journal: await _openJournal(masterKey, userPhone),
       folderId: folderId,
       userPhone: userPhone,
-      onProgress: (progress, bytesUploaded, speed, stage) {
-        if (!showProgress) return;
-        _uploadNotifier.updateProgress(
-          progress: progress,
-          bytesTransferred: bytesUploaded,
-          speed: speed,
-          stage: stage,
-        );
-      },
     );
+    final (thumbnailBytes, previewText) = await previews;
 
     final newItem = uploadedItem.copyWith(
       previewText: previewText,
@@ -521,15 +490,34 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     );
 
     state = [newItem, ...state];
-    if (showProgress) _uploadNotifier.completeUpload();
 
     // Persist immediately under the current user's phone key
     await _persistCurrentState(masterKey, userPhone);
     return newItem;
   }
 
-  /// Uploads a file of the camera backup into a top-level folder, without
-  /// covering the screen with its progress.
+  /// A small picture and the text of a file, if it has any. Never throws,
+  /// because a file is worth uploading without them.
+  Future<(Uint8List?, String?)> _previewsOf(UploadSource source) async {
+    final ext = source.name.contains('.') ? source.name.split('.').last.toLowerCase() : '';
+    try {
+      if (['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v'].contains(ext)) {
+        final bytes = source is MemorySource ? source.bytes : Uint8List(0);
+        return (await ThumbnailHelper.generateVideoThumbnail(bytes, ext, filePath: source.path), null);
+      } else if (['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic'].contains(ext) &&
+          source.length <= _maxPictureForThumbnail) {
+        return (await ThumbnailHelper.imageThumbnail(await source.read(0, source.length)), null);
+      } else if (['txt', 'md', 'json', 'csv', 'dart', 'py', 'html', 'js', 'xml', 'log'].contains(ext) &&
+          source.length <= _maxTextPreview) {
+        return (null, utf8.decode(await source.read(0, source.length)));
+      }
+    } catch (_) {
+      // For example text that is not UTF-8. It can still be opened after downloading.
+    }
+    return (null, null);
+  }
+
+  /// Uploads a file of the camera backup into a top-level folder.
   Future<void> backUp(
     UploadSource source, {
     required String folderName,
@@ -545,7 +533,6 @@ class DriveController extends StateNotifier<List<DriveItem>> {
       masterKey: await _deriveMasterKey(passphrase, userPhone),
       folderId: folder()?.id,
       userPhone: userPhone,
-      showProgress: false,
     );
   }
 

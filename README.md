@@ -132,7 +132,8 @@ What you should know before trusting it with something:
 - In a browser, a file is loaded into memory completely, so very large files can fail there. The Android app reads and
   saves files piece by piece. Previews are limited to 150 MB.
 - Files up to 50 MB are sent in one piece and start over after an interruption.
-- Camera backup pauses while the app is in the background and continues when it is opened again.
+- Uploads go on while another app is open, with their progress in the notification bar. Removing UnboundDrive from the
+  list of recent apps ends them. New camera pictures are looked for when the app is opened.
 - There is no preview for Office files.
 
 ## Project structure
@@ -161,6 +162,7 @@ With an Android phone or emulator connected, this checks the native parts:
 ```bash
 flutter test integration_test/device_media_test.dart
 flutter test integration_test/native_crypto_test.dart
+flutter test integration_test/telegram_library_test.dart
 ```
 
 If you change the key derivation or the file format, existing files can become unreadable. The Python and Dart

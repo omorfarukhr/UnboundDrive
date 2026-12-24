@@ -32,6 +32,9 @@ class HttpBridgeBackend implements TelegramVaultBackend {
   @override
   bool get isNativeTdlib => false;
 
+  @override
+  TelegramLink get link => const TelegramLink();
+
   final StreamController<void> _sessionExpired = StreamController<void>.broadcast();
   BridgeLogin? _login;
 
