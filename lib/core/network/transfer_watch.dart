@@ -1,11 +1,11 @@
 import 'dart:async';
 
-/// Tells a slow upload from one that is stuck.
+/// Tells a slow transfer from one that is stuck.
 ///
-/// Telegram confirms an upload in pieces and has several of them on the way at
-/// once, so over a slow connection nothing is confirmed for minutes although it
-/// works. What the phone really sends tells the difference.
-class UploadWatch {
+/// Files travel in pieces, several of them at once, so over a slow connection no
+/// piece is finished for minutes although it works. What the phone really sends
+/// or receives tells the difference.
+class TransferWatch {
   static const Duration _interval = Duration(seconds: 2);
 
   /// Less than this in [stuckAfter] are only attempts to reach the other side.
@@ -13,18 +13,19 @@ class UploadWatch {
   static const Duration stuckAfter = Duration(seconds: 30);
   static const Duration giveUpAfter = Duration(minutes: 3);
 
-  /// The limit while data leaves the phone but Telegram confirms none of it.
+  /// The limit while data moves but no piece is ever finished.
   static const Duration unconfirmedLimit = Duration(minutes: 15);
 
-  final Future<int?> Function() sentBytes;
+  /// What the phone has sent, or received, so far.
+  final Future<int?> Function() movedBytes;
 
   /// Called when nothing moved for [stuckAfter], and again after each further one.
   final void Function() reconnect;
 
-  /// Told how many bytes per second leave the phone, null if that is not known.
+  /// Told how many bytes per second move, null if that is not known.
   final void Function(double? bytesPerSecond)? onRate;
 
-  UploadWatch({required this.sentBytes, required this.reconnect, this.onRate});
+  TransferWatch({required this.movedBytes, required this.reconnect, this.onRate});
 
   final List<(Duration, int)> _samples = []; // of the last [stuckAfter], oldest first
   Duration _now = Duration.zero;
@@ -32,16 +33,16 @@ class UploadWatch {
   Duration _lastMoved = Duration.zero;
   Duration _lastReconnect = Duration.zero;
 
-  /// Telegram has received something.
+  /// A piece is finished.
   void confirmed() => _lastConfirmed = _lastMoved = _now;
 
-  /// Waits for [result]. Throws a [TimeoutException] if the upload is stuck.
+  /// Waits for [result]. Throws a [TimeoutException] if the transfer is stuck.
   Future<T> wait<T>(Future<T> result) async {
     final stuck = Completer<Never>()..future.ignore();
-    sentBytes().then((total) => total == null ? null : _samples.insert(0, (Duration.zero, total))).ignore();
+    movedBytes().then((total) => total == null ? null : _samples.insert(0, (Duration.zero, total))).ignore();
     final timer = Timer.periodic(_interval, (timer) async {
       _now = _interval * timer.tick;
-      final total = await sentBytes().catchError((Object _) => null);
+      final total = await movedBytes().catchError((Object _) => null);
       if (stuck.isCompleted || !timer.isActive) return;
       _look(total);
       if (_now - _lastMoved >= giveUpAfter || _now - _lastConfirmed >= unconfirmedLimit) {

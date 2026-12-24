@@ -1,7 +1,7 @@
 name: unbounddrive
 description: "UnboundDrive - Infinite, subscription-free mobile cloud drive powered by Telegram."
 publish_to: "none"
-version: 1.1.2+4
+version: 1.2.0+5
 
 environment:
   sdk: ">=3.3.0 <4.0.0"

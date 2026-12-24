@@ -10,6 +10,7 @@ import '../../../../core/security/hardware_security_manager.dart';
 import '../../../../core/security/isolate_crypto_worker.dart';
 import '../../../../core/security/secure_vault_manifest.dart';
 import '../../../../core/telegram/bridge_session.dart';
+import '../../../../core/streaming/streamed_file.dart';
 import '../../../../core/telegram/vault_messages.dart';
 import '../../../../core/transfers/resumable_transfer_manager.dart';
 import '../../../../core/transfers/upload_journal.dart';
@@ -99,6 +100,7 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     // in-memory state.
     state = const [];
     _deleted = {};
+    _storageService.clearTransfers();
 
     // 1. Load from phone-specific local cache
     await _loadPersistedItemsForPhone(phone);
@@ -200,6 +202,7 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     _journal = null;
     _deleted = {};
     state = const [];
+    _storageService.clearTransfers();
   }
 
   // ---------------------------------------------------------------------------
@@ -398,6 +401,8 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     final result = await FilePicker.platform.pickFiles(
       allowMultiple: true,
       withData: kIsWeb, // elsewhere the file is read piece by piece
+      allowCompression: false,
+      compressionQuality: 0,
     );
 
     if (result == null || result.files.isEmpty) return;
@@ -443,6 +448,8 @@ class DriveController extends StateNotifier<List<DriveItem>> {
       type: FileType.media,
       allowMultiple: false,
       withData: kIsWeb, // elsewhere the file is read piece by piece
+      allowCompression: false,
+      compressionQuality: 0,
     );
     if (result == null || result.files.isEmpty) return;
     await setVaultPassphrase(masterPassword, userPhone);
@@ -472,6 +479,7 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     String? folderId,
     String? userPhone,
   }) async {
+    final account = _currentPhone;
     // Made while the file is on its way, so the upload starts and shows at once
     final previews = _previewsOf(source);
     final uploadedItem = await _storageService.uploadFile(
@@ -482,6 +490,8 @@ class DriveController extends StateNotifier<List<DriveItem>> {
       userPhone: userPhone,
     );
     final (thumbnailBytes, previewText) = await previews;
+    // Someone else may have logged in. The file belongs to the other account.
+    if (_currentPhone != account) throw Exception("This account is logged out.");
 
     final newItem = uploadedItem.copyWith(
       previewText: previewText,
@@ -595,6 +605,8 @@ class DriveController extends StateNotifier<List<DriveItem>> {
     final result = await FilePicker.platform.pickFiles(
       dialogTitle: "Choose '${upload.fileName}' again to continue",
       withData: kIsWeb,
+      allowCompression: false,
+      compressionQuality: 0,
     );
     if (result == null || result.files.isEmpty) return null;
     final picked = await _sourceOf(result.files.first);
@@ -621,6 +633,7 @@ class DriveController extends StateNotifier<List<DriveItem>> {
   Future<Uint8List> downloadItem(DriveItem item, {
     required String masterPassword,
     String? userPhone,
+    void Function(double progress, String speed)? onProgress,
   }) async {
     if (item.rawBytes != null && item.rawBytes!.isNotEmpty) {
       return item.rawBytes!;
@@ -634,10 +647,24 @@ class DriveController extends StateNotifier<List<DriveItem>> {
       masterKey: masterKey,
       fallbackKeys: fallbacks,
       userPhone: effectivePhone,
+      onProgress: onProgress,
     );
 
     _keepBytes(item.id, downloadedBytes);
     return downloadedBytes;
+  }
+
+  bool get canStream => _storageService.canStream;
+
+  /// Opens a video or audio file to play it while it downloads.
+  Future<StreamedFile> openStream(DriveItem item, {required String masterPassword, String? userPhone}) async {
+    final effectivePhone = userPhone ?? _currentPhone;
+    return _storageService.openStream(
+      item: item,
+      masterKey: await _deriveMasterKey(masterPassword, effectivePhone),
+      fallbackKeys: await _getLegacyFallbackKeys(),
+      userPhone: effectivePhone,
+    );
   }
 
   @visibleForTesting

@@ -1061,7 +1061,7 @@ async def handle_sync_manifest(request):
         dest = channel_id or "me"
 
         file_obj = io.BytesIO(manifest_bytes)
-        file_obj.name = "vault_ledger.ubd"
+        file_obj.name = "UnboundDrive file list - do not delete.ubd"
 
         msg = await client.send_file(
             dest,

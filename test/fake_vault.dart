@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:unbounddrive/core/streaming/part_reader.dart';
 import 'package:unbounddrive/core/telegram/http_bridge_backend.dart';
 import 'package:unbounddrive/core/telegram/telegram_backend.dart';
 import 'package:unbounddrive/core/telegram/vault_messages.dart';
@@ -65,8 +67,31 @@ class FakeVault extends HttpBridgeBackend {
   }
 
   @override
-  Future<Uint8List> downloadChunk({required VaultMessageRef message, String? userPhone}) async =>
-      _find(message)?.$2 ?? (throw Exception("404"));
+  Future<Uint8List> downloadChunk({
+    required VaultMessageRef message,
+    String? userPhone,
+    void Function(int receivedBytes, int totalBytes)? onProgress,
+  }) async {
+    final bytes = _find(message)?.$2 ?? (throw Exception("404"));
+    await whileReceiving?.call((received) => onProgress?.call(received, bytes.length));
+    return bytes;
+  }
+
+  /// Runs while a part arrives.
+  Future<void> Function(void Function(int receivedBytes) onProgress)? whileReceiving;
+
+  @override
+  bool canStream = false;
+
+  /// The readers handed out, newest last.
+  final readers = <FakePartReader>[];
+
+  @override
+  Future<PartReader> openPart({required VaultMessageRef message, String? userPhone}) async {
+    final reader = FakePartReader(_find(message)?.$2 ?? (throw Exception("404")));
+    readers.add(reader);
+    return reader;
+  }
 
   @override
   Future<List<bool>> messagesExist({required List<VaultMessageRef> messages, String? userPhone}) async {
@@ -112,6 +137,42 @@ class FakeVault extends HttpBridgeBackend {
   }
 }
 
+/// A part that arrives only where it is read, as with a slow connection.
+class FakePartReader implements PartReader {
+  final Uint8List bytes;
+  final reads = <(int, int)>[];
+  bool isClosed = false;
+  final _whole = Completer<String>();
+
+  FakePartReader(this.bytes) {
+    _whole.future.ignore();
+  }
+
+  int get bytesRead => reads.fold(0, (sum, r) => sum + r.$2 - r.$1);
+
+  /// The rest arrives as well.
+  void finish(String path) {
+    File(path).writeAsBytesSync(bytes);
+    _whole.complete(path);
+  }
+
+  @override
+  int get length => bytes.length;
+
+  @override
+  Future<Uint8List> read(int start, int end, {bool Function()? isCurrent}) async {
+    if (isClosed) throw StateError("closed");
+    reads.add((start, end));
+    return Uint8List.sublistView(bytes, start, end);
+  }
+
+  @override
+  Future<String> get whole => _whole.future;
+
+  @override
+  Future<void> close() async => isClosed = true;
+}
+
 /// Gives the app a real, temporary documents folder.
 Directory useTemporaryStorage() {
   final folder = Directory.systemTemp.createTempSync('unbounddrive_test');
@@ -119,6 +180,17 @@ Directory useTemporaryStorage() {
     const MethodChannel('plugins.flutter.io/path_provider'),
     (_) async => folder.path,
   );
-  addTearDown(() => folder.deleteSync(recursive: true));
+  addTearDown(() async {
+    for (int attempt = 1;; attempt++) {
+      try {
+        return folder.deleteSync(recursive: true);
+      } on FileSystemException {
+        // Something is still being saved in the background
+        if (attempt == 20) rethrow;
+        sleep(const Duration(milliseconds: 100));
+        await Future<void>.value();
+      }
+    }
+  });
   return folder;
 }

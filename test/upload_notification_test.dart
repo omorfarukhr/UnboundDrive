@@ -13,7 +13,7 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
       const MethodChannel('app.unbounddrive/uploads'),
       (call) async {
-        sent.add((call.method, call.arguments as Map<Object?, Object?>));
+        sent.add((call.method, call.arguments as Map<Object?, Object?>? ?? const {}));
         return null;
       },
     );
@@ -86,6 +86,15 @@ void main() {
     await tester.pump(UploadNotification.linger);
     expect(sent.last.$1, 'finish');
     expect(sent.last.$2, {'title': 'Upload failed', 'text': 'a.jpg: offline', 'percent': 100, 'state': 'failed'});
+  });
+
+  testOnAndroid('disappears when the user logs out', (tester) async {
+    notification.update([item('a.jpg')]);
+    await tester.pump(const Duration(seconds: 2));
+    notification.update([]);
+    await tester.pump(const Duration(minutes: 1));
+    expect(sent.last.$1, 'hide');
+    expect(sent.where((s) => s.$1 == 'finish'), isEmpty);
   });
 
   testOnAndroid('downloads and unfinished uploads of an earlier day do not appear', (tester) async {

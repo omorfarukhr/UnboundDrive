@@ -81,6 +81,8 @@ class TransferManager extends StateNotifier<List<TransferItem>> {
     }).toList();
   }
 
+  void clear() => state = const [];
+
   void clearCompleted() {
     state = state.where((item) => item.status != TransferStatus.completed).toList();
   }

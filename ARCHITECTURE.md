@@ -28,6 +28,7 @@ of files and folders. With the passphrase, a new device can rebuild everything f
 | Encryption and key derivation | `lib/core/security/` |
 | Telegram backends, rules for messages | `lib/core/telegram/` |
 | Upload and download engine, upload journal | `lib/core/transfers/` |
+| Playing while downloading | `lib/core/streaming/` |
 | Bridge for the web app and share links | `server/telegram_bridge.py` |
 
 ## What is stored in the channel
@@ -63,7 +64,8 @@ both sides check the same values.
    confirmation, which takes minutes over a slow connection, the speed is what Android counts as sent.
 3. After each part, `UploadJournal` saves the progress in an encrypted file on the device.
 4. The new file is added to the list, and the list is uploaded again. Before that, the list in Telegram is read and
-   merged, so changes of other devices are kept. The last five lists stay in the channel.
+   merged, so changes of other devices are kept. The last five lists stay in the channel, as files named
+   "UnboundDrive file list - do not delete.ubd".
 
 A failed part is tried three times. After that the upload stops and is shown in the Transfer Center with **Resume**
 and **Discard**. Resuming compares the checksum of the file, asks Telegram which parts still exist and sends the
@@ -74,12 +76,22 @@ demands when it limits the account.
 (`UploadNotification`, `UploadService.kt`) both show what it says. The notification belongs to a foreground service,
 which keeps Android from stopping the app during an upload.
 
-`UploadWatch` tells a slow upload from a stuck one. If nothing leaves the phone for half a minute, it makes TDLib open
-new connections, and after three minutes it gives up. `NetworkChannel.kt` does the same as soon as the phone changes the
+`TransferWatch` tells a slow transfer from a stuck one. If nothing moves for half a minute, it makes TDLib open new
+connections, and after three minutes it gives up. `NetworkChannel.kt` does the same as soon as the phone changes the
 network, for example when a VPN connects. TDLib cannot see that: left alone, it waited 135 seconds for a dead
 connection, and 2 seconds when told.
 
 Encryption runs in background isolates. Browsers do not support them, so on the web it runs on the main thread.
+
+## Playing while downloading
+
+Media players only accept addresses, so `MediaServer` offers the file on `127.0.0.1`. Its address contains a random part,
+because other apps on the phone can reach it too. `StreamedFile` decrypts the bytes the player asks for: with AES-CBC, any
+block can be decrypted with the encrypted block before it. It gets them from a `PartReader`, which lets TDLib download
+from any place in the file. When the player jumps, for example to the index at the end of a video, the download jumps too.
+
+The signature is checked as soon as a part has arrived completely. Use this only for playing. Everything else has to be
+checked before it is used. The bridge only sends whole parts (`canStream` is false), so the web app loads files first.
 
 ## Syncing
 

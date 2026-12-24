@@ -59,7 +59,11 @@ class FakeBackend extends HttpBridgeBackend {
   }
 
   @override
-  Future<Uint8List> downloadChunk({required VaultMessageRef message, String? userPhone}) async =>
+  Future<Uint8List> downloadChunk({
+    required VaultMessageRef message,
+    String? userPhone,
+    void Function(int receivedBytes, int totalBytes)? onProgress,
+  }) async =>
       stored[message.messageId]!;
 }
 
