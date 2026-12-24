@@ -14,7 +14,7 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.net.Inet4Address
 
-/** Reports when the phone switches to another network, and how much the app has sent. */
+/** Reports when the phone switches to another network, and how much the app has sent and received. */
 class NetworkChannel(context: Context) : EventChannel.StreamHandler, MethodChannel.MethodCallHandler {
     companion object {
         const val CHANGES = "app.unbounddrive/network"
@@ -42,6 +42,7 @@ class NetworkChannel(context: Context) : EventChannel.StreamHandler, MethodChann
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "sentBytes" -> result.success(TrafficStats.getUidTxBytes(Process.myUid()))
+            "receivedBytes" -> result.success(TrafficStats.getUidRxBytes(Process.myUid()))
             else -> result.notImplemented()
         }
     }

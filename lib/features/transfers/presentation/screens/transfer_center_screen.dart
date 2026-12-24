@@ -14,65 +14,89 @@ class TransferCenterScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final transfers = ref.watch(transferManagerProvider);
+    final uploads = transfers.where((t) => t.type == TransferType.upload).toList();
+    final downloads = transfers.where((t) => t.type == TransferType.download).toList();
+    String title(String name, List<TransferItem> items) => items.isEmpty ? name : "$name (${items.length})";
 
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text(
-          "Transfer Center",
-          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 20),
+    return DefaultTabController(
+      length: 2,
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text(
+            "Transfer Center",
+            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 20),
+          ),
+          actions: [
+            if (transfers.any((t) => t.status == TransferStatus.completed))
+              TextButton(
+                onPressed: () => ref.read(transferManagerProvider.notifier).clearCompleted(),
+                child: const Text("Clear Done", style: TextStyle(color: AppColors.accent)),
+              ),
+          ],
+          bottom: TabBar(
+            labelColor: AppColors.accent,
+            unselectedLabelColor: AppColors.textMuted,
+            indicatorColor: AppColors.accent,
+            dividerColor: AppColors.darkBorder,
+            tabs: [
+              Tab(text: title("Uploads", uploads)),
+              Tab(text: title("Downloads", downloads)),
+            ],
+          ),
         ),
-        actions: [
-          if (transfers.isNotEmpty)
-            TextButton(
-              onPressed: () => ref.read(transferManagerProvider.notifier).clearCompleted(),
-              child: const Text("Clear Done", style: TextStyle(color: AppColors.accent)),
+        body: TabBarView(
+          children: [
+            _buildList(context, ref, uploads, Icons.upload_rounded, "No uploads",
+                "Files you upload appear here, with their progress and speed."),
+            _buildList(context, ref, downloads, Icons.download_rounded, "No downloads",
+                "Files you save on this device appear here."),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildList(
+    BuildContext context,
+    WidgetRef ref,
+    List<TransferItem> items,
+    IconData icon,
+    String emptyTitle,
+    String emptyText,
+  ) {
+    if (items.isNotEmpty) {
+      return ListView.separated(
+        padding: const EdgeInsets.all(16),
+        itemCount: items.length,
+        separatorBuilder: (_, __) => const SizedBox(height: 12),
+        itemBuilder: (context, index) => _buildTransferCard(context, ref, items[index]),
+      );
+    }
+    return Center(
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Container(
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(color: AppColors.darkCard, borderRadius: BorderRadius.circular(24)),
+            child: Icon(icon, size: 56, color: AppColors.primaryLight),
+          ),
+          const SizedBox(height: 20),
+          Text(
+            emptyTitle,
+            style: const TextStyle(color: AppColors.textLight, fontWeight: FontWeight.bold, fontSize: 18),
+          ),
+          const SizedBox(height: 8),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 32),
+            child: Text(
+              emptyText,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: AppColors.textMuted, fontSize: 13),
             ),
+          ),
         ],
       ),
-      body: transfers.isEmpty
-          ? Center(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Container(
-                    padding: const EdgeInsets.all(20),
-                    decoration: BoxDecoration(
-                      color: AppColors.darkCard,
-                      borderRadius: BorderRadius.circular(24),
-                    ),
-                    child: const Icon(
-                      Icons.swap_vert_circle_outlined,
-                      size: 64,
-                      color: AppColors.primaryLight,
-                    ),
-                  ),
-                  const SizedBox(height: 20),
-                  const Text(
-                    "No Active Transfers",
-                    style: TextStyle(
-                      color: AppColors.textLight,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 18,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  const Text(
-                    "Uploads and downloads will show their progress and speed here.",
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: AppColors.textMuted, fontSize: 13),
-                  ),
-                ],
-              ),
-            )
-          : ListView.separated(
-              padding: const EdgeInsets.all(16),
-              itemCount: transfers.length,
-              separatorBuilder: (_, __) => const SizedBox(height: 12),
-              itemBuilder: (context, index) {
-                final item = transfers[index];
-                return _buildTransferCard(context, ref, item);
-              },
-            ),
     );
   }
 

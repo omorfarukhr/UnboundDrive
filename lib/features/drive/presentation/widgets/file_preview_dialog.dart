@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../app/theme/app_colors.dart';
+import '../../../../core/streaming/media_server.dart';
+import '../../../../core/streaming/streamed_file.dart';
 import '../../../../core/utils/file_utils.dart';
 import '../../../auth/presentation/controllers/auth_controller.dart';
 import '../../domain/models/drive_item.dart';
@@ -37,13 +39,20 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
   Uint8List? _loadedBytes;
   bool _isLoadingContent = false;
   String? _contentError;
+  double _progress = 0;
+  String _speed = "";
+
+  /// While a video or a song plays before it is downloaded completely.
+  StreamedFile? _stream;
+  MediaServer? _server;
 
   /// Previews are held in memory.
   static const int _maxPreviewSize = 150 * 1024 * 1024;
 
+  late final bool _canStream = ref.read(driveControllerProvider.notifier).canStream;
   late final _Preview _preview = _previewFor(widget.item);
 
-  static _Preview _previewFor(DriveItem item) {
+  _Preview _previewFor(DriveItem item) {
     final kind = switch (item.extension.toLowerCase()) {
       "jpg" || "jpeg" || "png" || "gif" || "webp" || "heic" => _Preview.image,
       "mp4" || "mov" || "mkv" || "webm" || "avi" || "m4v" => _Preview.video,
@@ -52,7 +61,22 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
       "txt" || "md" || "json" || "csv" || "log" || "xml" || "html" || "js" || "py" || "dart" => _Preview.text,
       _ => _Preview.none,
     };
+    if (_canStream && (kind == _Preview.video || kind == _Preview.audio)) return kind;
     return kind != _Preview.none && item.size > _maxPreviewSize ? _Preview.tooLarge : kind;
+  }
+
+  static const _videoTypes = {
+    "mov": "video/quicktime",
+    "mkv": "video/x-matroska",
+    "webm": "video/webm",
+    "avi": "video/x-msvideo",
+  };
+
+  String get _mimeType {
+    final extension = widget.item.extension.toLowerCase();
+    return _preview == _Preview.audio
+        ? AudioPlayer.mimeTypeOf(extension)
+        : _videoTypes[extension] ?? "video/mp4";
   }
 
   @override
@@ -68,7 +92,69 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
     }
   }
 
-  Future<void> _fetchFileContent({bool forcePrompt = false}) async {
+  @override
+  void dispose() {
+    _closeStream();
+    super.dispose();
+  }
+
+  void _closeStream() {
+    _server?.close();
+    _stream?.close();
+    _server = null;
+    _stream = null;
+  }
+
+  /// Plays the file while it downloads. False if that does not work.
+  Future<bool> _startStream(String passphrase, String? phone) async {
+    if (!_canStream || !(_preview == _Preview.video || _preview == _Preview.audio)) return false;
+    StreamedFile? stream;
+    try {
+      stream = await ref
+          .read(driveControllerProvider.notifier)
+          .openStream(widget.item, masterPassword: passphrase, userPhone: phone);
+      final server = await MediaServer.start(
+        length: stream.length,
+        extension: widget.item.extension.toLowerCase(),
+        mimeType: _mimeType,
+        read: stream.read,
+      );
+      if (!mounted) {
+        await server.close();
+        await stream.close();
+        return true;
+      }
+      stream.changed.then((_) {
+        if (!mounted) return;
+        setState(() {
+          _closeStream();
+          _contentError = "This file was changed in Telegram after you uploaded it, so it is not played.";
+        });
+      });
+      setState(() {
+        _stream = stream;
+        _server = server;
+        _isLoadingContent = false;
+      });
+      return true;
+    } catch (_) {
+      await stream?.close();
+      return false;
+    }
+  }
+
+  void _streamFailed() {
+    if (!mounted || _server == null) return;
+    setState(() {
+      _closeStream();
+      if (widget.item.size > _maxPreviewSize) {
+        _contentError = "This file cannot be played here. Download it to open it in another player.";
+      }
+    });
+    if (_contentError == null) _fetchFileContent(stream: false);
+  }
+
+  Future<void> _fetchFileContent({bool forcePrompt = false, bool stream = true}) async {
     if (!mounted) return;
     final driveCtrl = ref.read(driveControllerProvider.notifier);
     final auth = ref.read(authControllerProvider);
@@ -102,13 +188,24 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
     setState(() {
       _isLoadingContent = true;
       _contentError = null;
+      _progress = 0;
+      _speed = "";
     });
+    if (stream && await _startStream(pass, auth.phoneNumber)) return;
+    if (!mounted) return;
 
     try {
       final bytes = await driveCtrl.downloadItem(
         widget.item,
         masterPassword: pass,
         userPhone: auth.phoneNumber,
+        onProgress: (progress, speed) {
+          if (!mounted) return;
+          setState(() {
+            _progress = progress;
+            _speed = speed;
+          });
+        },
       );
 
       if (mounted) {
@@ -330,34 +427,7 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
   }
 
   Widget _buildPreviewContent() {
-    if (_isLoadingContent) {
-      return Container(
-        height: 260,
-        color: const Color(0xFF151922),
-        child: Center(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const SizedBox(
-                width: 36,
-                height: 36,
-                child: CircularProgressIndicator(strokeWidth: 3, color: AppColors.accent),
-              ),
-              const SizedBox(height: 16),
-              const Text(
-                "Downloading and decrypting...",
-                style: TextStyle(color: AppColors.textLight, fontSize: 13, fontWeight: FontWeight.w600),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                FileUtils.formatBytes(widget.item.size),
-                style: const TextStyle(color: AppColors.textMuted, fontSize: 11),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
+    if (_isLoadingContent) return _buildLoading();
 
     if (_contentError != null && (_loadedBytes == null || _loadedBytes!.isEmpty)) {
       return Container(
@@ -416,6 +486,24 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
           ),
         );
       }
+    } else if (_server != null) {
+      return _preview == _Preview.audio
+          ? AudioPlayer(
+              key: ValueKey(_server),
+              uri: _server!.uri,
+              name: widget.item.name,
+              extension: widget.item.extension,
+              onError: _streamFailed,
+            )
+          : RealVideoPlayerWidget(
+              key: ValueKey(_server),
+              videoId: widget.item.id,
+              videoUrl: "${_server!.uri}",
+              fileName: widget.item.name,
+              extension: widget.item.extension,
+              poster: widget.item.thumbnailBytes,
+              onError: _streamFailed,
+            );
     } else if (_preview == _Preview.video) {
       return RealVideoPlayerWidget(
         videoId: widget.item.id,
@@ -507,6 +595,49 @@ class _FilePreviewDialogState extends ConsumerState<FilePreviewDialog> {
         ),
       );
     }
+  }
+
+  /// The small picture from the list at once, and over it how far the file is.
+  Widget _buildLoading() {
+    final thumbnail = widget.item.thumbnailBytes;
+    final percent = (_progress * 100).floor();
+    final numbers = [if (percent > 0) "$percent%", if (percent > 0) _speed].where((t) => t.isNotEmpty).join(" · ");
+    return Container(
+      height: 260,
+      color: const Color(0xFF151922),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          if (thumbnail != null)
+            Image.memory(thumbnail, fit: BoxFit.contain, errorBuilder: (_, __, ___) => const SizedBox()),
+          if (thumbnail == null || _preview == _Preview.video)
+            const Center(child: CircularProgressIndicator(strokeWidth: 3, color: AppColors.accent)),
+          Align(
+            alignment: Alignment.bottomCenter,
+            child: Container(
+              padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
+              color: Colors.black54,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    ["Loading ${FileUtils.formatBytes(widget.item.size)}", if (numbers.isNotEmpty) numbers].join(" · "),
+                    style: const TextStyle(color: AppColors.textLight, fontSize: 12),
+                  ),
+                  const SizedBox(height: 6),
+                  LinearProgressIndicator(
+                    value: _progress > 0 ? _progress : null,
+                    minHeight: 3,
+                    backgroundColor: Colors.white12,
+                    color: AppColors.accent,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _buildMetaRow(String label, String value) {

@@ -16,9 +16,13 @@ class NetworkMonitor {
 
   /// What this app has sent since the phone started, counted by Android. Null
   /// if it is not known.
-  static Future<int?> sentBytes() async {
+  static Future<int?> sentBytes() => _count('sentBytes');
+
+  static Future<int?> receivedBytes() => _count('receivedBytes');
+
+  static Future<int?> _count(String method) async {
     if (!isSupported) return null;
-    final bytes = await _traffic.invokeMethod<int>('sentBytes');
+    final bytes = await _traffic.invokeMethod<int>(method);
     return bytes == null || bytes < 0 ? null : bytes;
   }
 }

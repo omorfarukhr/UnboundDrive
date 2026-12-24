@@ -14,7 +14,8 @@ device before they are uploaded, with a passphrase only you know.
 - Upload and download any file. Files over 50 MB are sent in 20 MB parts.
 - Interrupted uploads can be resumed, even after restarting the app. Only missing parts are sent again.
 - Folders, rename, move, search and filters for photos, videos and documents.
-- Preview for images, videos, audio, PDF and text files.
+- Preview for images, videos, audio, PDF and text files. On Android, videos and audio play while they download.
+- Files are stored exactly as they are. Nothing is compressed or converted.
 - Camera backup on Android: new photos and videos are uploaded while the app is open.
 - Public share links that open in any browser. The key is part of the link and is never sent to the server.
 - Your files and folders appear on every device where you log in and enter your passphrase.
@@ -123,6 +124,8 @@ What you should know before trusting it with something:
   in the app does not change the name in Telegram.
 - **Use a long passphrase.** The key is derived with a function made for this project. It is called Argon2id in the
   code, but it is not the standard algorithm and it uses only about 128 KB of memory, so short passphrases can be guessed.
+- **Videos and audio play before they are checked.** Whether a file was changed in Telegram can only be seen once all of
+  it has arrived. Playing stops then. Files you save are checked first.
 - **The bridge can access your whole Telegram account,** not only the vault. The `server/*.session` files are logins.
   Never share or commit them.
 - **The bridge speaks plain HTTP by default.** Use `--lan` without HTTPS only in a network you trust.
@@ -130,7 +133,9 @@ What you should know before trusting it with something:
 ## Known limits
 
 - In a browser, a file is loaded into memory completely, so very large files can fail there. The Android app reads and
-  saves files piece by piece. Previews are limited to 150 MB.
+  saves files piece by piece. Previews are limited to 150 MB, except
+  for videos and audio on Android.
+- Sizes are counted in thousands, as Android does. Telegram counts in 1024, so it shows 38.6 MB for a file of 40.5 MB.
 - Files up to 50 MB are sent in one piece and start over after an interruption.
 - Uploads go on while another app is open, with their progress in the notification bar. Removing UnboundDrive from the
   list of recent apps ends them. New camera pictures are looked for when the app is opened.

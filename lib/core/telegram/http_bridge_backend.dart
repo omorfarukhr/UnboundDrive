@@ -9,6 +9,7 @@ import '../constants/network_config.dart';
 import '../constants/telegram_constants.dart';
 import '../transfers/resumable_transfer_manager.dart';
 import '../transfers/sealed_part.dart';
+import '../streaming/part_reader.dart';
 import 'bridge_session.dart';
 import 'telegram_backend.dart';
 import 'vault_messages.dart';
@@ -286,9 +287,17 @@ class HttpBridgeBackend implements TelegramVaultBackend {
   }
 
   @override
+  bool get canStream => false;
+
+  @override
+  Future<PartReader> openPart({required VaultMessageRef message, String? userPhone}) =>
+      throw UnsupportedError("The bridge sends whole parts.");
+
+  @override
   Future<Uint8List> downloadChunk({
     required VaultMessageRef message,
     String? userPhone,
+    void Function(int receivedBytes, int totalBytes)? onProgress,
   }) async {
     final queryParams = <String, String>{
       "message_id": toServerMessageId(message.messageId).toString(),

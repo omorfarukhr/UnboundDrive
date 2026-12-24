@@ -27,6 +27,14 @@ class NativeCrypto {
       (await _channel.invokeMethod<String>(
           'seal', {'path': path, 'start': start, 'end': end, 'key': key, 'target': target}))!;
 
+  /// Whether an envelope was made with [key] and not changed since.
+  static Future<bool> verify({required String path, required Uint8List key}) async =>
+      (await _channel.invokeMethod<bool>('verify', {'path': path, 'key': key}))!;
+
+  /// Decrypts whole blocks from the middle of an envelope, without checking them.
+  static Future<Uint8List> decryptBlocks(Uint8List data, {required Uint8List key, required Uint8List iv}) async =>
+      (await _channel.invokeMethod<Uint8List>('decryptBlocks', {'data': data, 'key': key, 'iv': iv}))!;
+
   /// Null if the key is wrong or the data was changed.
   static Future<Uint8List?> open({required Uint8List envelope, required Uint8List key}) async {
     final source = await temporaryFile("sealed");

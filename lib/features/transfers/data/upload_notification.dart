@@ -57,6 +57,8 @@ class UploadNotification {
         'percent': percent > 0 ? percent : -1,
         'state': 'running',
       });
+    } else if (_seen.isNotEmpty && items.isEmpty && _end == null) {
+      _hide(); // logged out
     } else if (_seen.isNotEmpty && _end == null) {
       final ended = uploads.where((i) => _seen.contains(i.id)).toList();
       final failed = ended.where((i) => i.status == TransferStatus.failed).toList();
@@ -77,6 +79,14 @@ class UploadNotification {
         _send('finish', result);
       });
     }
+  }
+
+  void _hide() {
+    _seen.clear();
+    _pause?.cancel();
+    _pause = null;
+    _shown = _next = null;
+    _channel.invokeMethod<void>('hide').ignore();
   }
 
   /// Android ignores notifications that change too often.

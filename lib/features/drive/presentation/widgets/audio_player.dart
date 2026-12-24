@@ -6,11 +6,20 @@ import '../../../../app/theme/app_colors.dart';
 import '../../../../core/platform/temporary_media.dart';
 
 class AudioPlayer extends StatefulWidget {
-  final Uint8List bytes;
+  /// The sound itself, or [uri] where it can be read.
+  final Uint8List? bytes;
+  final Uri? uri;
   final String name;
   final String extension;
 
-  const AudioPlayer({super.key, required this.bytes, required this.name, required this.extension});
+  /// Called once if it cannot be played. Without it the player says so itself.
+  final void Function()? onError;
+
+  const AudioPlayer({super.key, this.bytes, this.uri, required this.name, required this.extension, this.onError})
+      : assert(bytes != null || uri != null);
+
+  static String mimeTypeOf(String extension) =>
+      _AudioPlayerState._mimeTypes[extension.toLowerCase()] ?? 'audio/mpeg';
 
   @override
   State<AudioPlayer> createState() => _AudioPlayerState();
@@ -38,24 +47,39 @@ class _AudioPlayerState extends State<AudioPlayer> {
 
   Future<void> _start() async {
     try {
-      final extension = widget.extension.toLowerCase();
-      final media = await TemporaryMedia.create(
-        widget.bytes,
-        extension: extension,
-        mimeType: _mimeTypes[extension] ?? 'audio/mpeg',
-      );
-      if (!mounted) return await media.dispose();
-      _media = media;
-      final path = media.path;
-      final player =
-          path == null ? VideoPlayerController.networkUrl(media.uri) : VideoPlayerController.file(io.File(path));
+      final player = widget.uri != null ? VideoPlayerController.networkUrl(widget.uri!) : await _playerForBytes();
+      if (player == null) return;
       _player = player;
+      player.addListener(() {
+        if (player.value.hasError) _fail();
+      });
       await player.initialize();
       if (mounted) setState(() {});
       await player.play();
     } catch (_) {
-      if (mounted) setState(() => _error = "This audio format cannot be played here. Download it instead.");
+      _fail();
     }
+  }
+
+  void _fail() {
+    if (!mounted || _error != null) return;
+    setState(() => _error = "This audio format cannot be played here. Download it instead.");
+    widget.onError?.call();
+  }
+
+  Future<VideoPlayerController?> _playerForBytes() async {
+    final media = await TemporaryMedia.create(
+      widget.bytes!,
+      extension: widget.extension.toLowerCase(),
+      mimeType: AudioPlayer.mimeTypeOf(widget.extension),
+    );
+    if (!mounted) {
+      await media.dispose();
+      return null;
+    }
+    _media = media;
+    final path = media.path;
+    return path == null ? VideoPlayerController.networkUrl(media.uri) : VideoPlayerController.file(io.File(path));
   }
 
   @override

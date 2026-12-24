@@ -21,6 +21,27 @@ void main() {
   setUpAll(() async => folder = await (await getTemporaryDirectory()).createTemp('crypto_test'));
   tearDownAll(() => folder.delete(recursive: true));
 
+  testWidgets('blocks from the middle can be decrypted, and changes are noticed', (tester) async {
+    final data = bytes(100000);
+    final part = await (await FileSource.open((await File('${folder.path}/plain').writeAsBytes(data)).path)).seal(0, 100000, key);
+    final sealed = await part.bytes();
+    const header = 52;
+    expect(
+      await NativeCrypto.decryptBlocks(
+        Uint8List.sublistView(sealed, header + 1600, header + 4800),
+        key: key,
+        iv: Uint8List.sublistView(sealed, header + 1584, header + 1600),
+      ),
+      data.sublist(1600, 4800),
+    );
+    expect(await NativeCrypto.verify(path: part.path!, key: key), isTrue);
+    expect(await NativeCrypto.verify(path: part.path!, key: Uint8List(32)), isFalse);
+    sealed[70000] ^= 1;
+    await File(part.path!).writeAsBytes(sealed);
+    expect(await NativeCrypto.verify(path: part.path!, key: key), isFalse);
+    await part.dispose();
+  });
+
   Future<FileSource> source(Uint8List data) async =>
       FileSource.open((await File('${folder.path}/source').writeAsBytes(data)).path);
 

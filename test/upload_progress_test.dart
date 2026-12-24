@@ -4,7 +4,7 @@ import 'dart:typed_data';
 import 'package:encrypt/encrypt.dart' as enc;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:unbounddrive/core/constants/app_version.dart';
-import 'package:unbounddrive/core/network/upload_watch.dart';
+import 'package:unbounddrive/core/network/transfer_watch.dart';
 import 'package:unbounddrive/core/telegram/telegram_backend.dart';
 import 'package:unbounddrive/core/transfers/resumable_transfer_manager.dart';
 import 'package:unbounddrive/core/transfers/speed_meter.dart';
@@ -56,7 +56,7 @@ void main() {
   });
 
   group('Speed', () {
-    const mb = 1024 * 1024;
+    const mb = 1000 * 1000;
     Duration s(double seconds) => Duration(milliseconds: (seconds * 1000).round());
 
     test('is what arrived during the last seconds', () {
@@ -70,7 +70,7 @@ void main() {
       for (double t = 20.5; t <= 26; t += 0.5) {
         speed = meter.add(s(t), 80 * mb + ((t - 20) * 0.1 * mb).round());
       }
-      expect(formatSpeed(speed), '102 KB/s');
+      expect(formatSpeed(speed), '100 KB/s');
     });
 
     test('falls to zero when nothing arrives any more', () {
@@ -90,7 +90,7 @@ void main() {
       meter.add(s(0), 0);
       meter.add(s(39.5), 0);
       // 20 MB at once are not 20 MB in half a second
-      expect(formatSpeed(meter.add(s(40), 20 * mb)), '512 KB/s');
+      expect(formatSpeed(meter.add(s(40), 20 * mb)), '500 KB/s');
     });
 
     test('starts again when a part has to be repeated', () {
@@ -113,7 +113,7 @@ void main() {
 
     vault.link = const TelegramLink(isConnected: false, bytesPerSecond: 0);
     await until(() => transfers.state.single.stage == 'Waiting for a connection to Telegram');
-    vault.link = const TelegramLink(bytesPerSecond: 5 * 1024);
+    vault.link = const TelegramLink(bytesPerSecond: 5 * 1000);
     await until(() => transfers.state.single.stage == 'Uploading to Telegram');
     expect(transfers.state.single.speed, '5 KB/s', reason: 'what leaves the phone');
     expect(transfers.state.single.bytesTransferred, 0, reason: 'nothing is confirmed');
@@ -135,7 +135,7 @@ void main() {
   group('A slow or dead connection', () {
     late int sent; // counted by the phone
     late int reconnects;
-    late UploadWatch watch;
+    late TransferWatch watch;
     double? rate;
     Object? error;
 
@@ -143,8 +143,8 @@ void main() {
       sent = 5000000;
       reconnects = 0;
       error = null;
-      watch = UploadWatch(
-          sentBytes: () async => sent, reconnect: () => reconnects++, onRate: (now) => rate = now);
+      watch = TransferWatch(
+          movedBytes: () async => sent, reconnect: () => reconnects++, onRate: (now) => rate = now);
     });
 
     Completer<int> start() {
@@ -164,7 +164,7 @@ void main() {
 
     testWidgets('a slow upload goes on although Telegram confirms nothing for minutes', (tester) async {
       final result = start();
-      await pass(tester, const Duration(minutes: 7), bytesPerSecond: 5 * 1024);
+      await pass(tester, const Duration(minutes: 7), bytesPerSecond: 5 * 1000);
       expect(error, isNull);
       expect(reconnects, 0, reason: 'new connections would start the pieces on their way again');
       expect(formatSpeed(rate!), '5 KB/s');
@@ -205,7 +205,7 @@ void main() {
     });
 
     testWidgets('confirmations count where the phone cannot tell what it sends', (tester) async {
-      watch = UploadWatch(sentBytes: () async => null, reconnect: () => reconnects++);
+      watch = TransferWatch(movedBytes: () async => null, reconnect: () => reconnects++);
       start();
       for (int i = 0; i < 10; i++) {
         await pass(tester, const Duration(minutes: 2));

@@ -2,6 +2,7 @@ import 'dart:typed_data';
 import '../../features/auth/domain/models/auth_state.dart';
 import '../transfers/resumable_transfer_manager.dart';
 import '../transfers/sealed_part.dart';
+import '../streaming/part_reader.dart';
 import 'telegram_backend_stub.dart'
     if (dart.library.io) 'tdlib_native_backend.dart'
     if (dart.library.html) 'http_bridge_backend.dart' as impl;
@@ -60,10 +61,18 @@ abstract class TelegramVaultBackend {
     void Function(int uploadedBytes, int totalBytes)? onProgress,
   });
 
+  /// [onProgress] is told what has arrived, if the backend knows it.
   Future<Uint8List> downloadChunk({
     required VaultMessageRef message,
     String? userPhone,
+    void Function(int receivedBytes, int totalBytes)? onProgress,
   });
+
+  /// Whether [openPart] works. Otherwise parts are only delivered as a whole.
+  bool get canStream;
+
+  /// For reading a part while it arrives.
+  Future<PartReader> openPart({required VaultMessageRef message, String? userPhone});
 
   /// Reads the vault channels and the recent part of Saved Messages.
   Future<VaultScan> scanVault({String? userPhone});

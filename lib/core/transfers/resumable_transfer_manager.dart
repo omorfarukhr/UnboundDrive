@@ -265,19 +265,11 @@ class ResumableTransferManager {
     List<enc.Key> fallbackKeys = const [],
     bool isEncrypted = true,
     required Future<Uint8List> Function(ChunkRecord chunk) downloadFn,
-    void Function(double progress, String speed)? onProgress,
   }) async {
     final keys = _keyBytes([masterKey, ...fallbackKeys]);
-    final speed = _AverageSpeed();
-    int finished = 0;
     final parts = await _pool.processChunks<Uint8List>(
       chunks: List.filled(chunkRecords.length, Uint8List(0)),
-      task: (index, _) async {
-        final part = await _fetchChunk(chunkRecords[index], keys, isEncrypted, downloadFn);
-        finished++;
-        onProgress?.call(finished / chunkRecords.length, speed.add(part.length));
-        return part;
-      },
+      task: (index, _) => _fetchChunk(chunkRecords[index], keys, isEncrypted, downloadFn),
     );
     final builder = BytesBuilder(copy: false);
     parts.forEach(builder.add);
@@ -291,14 +283,10 @@ class ResumableTransferManager {
     List<enc.Key> fallbackKeys = const [],
     bool isEncrypted = true,
     required Future<Uint8List> Function(ChunkRecord chunk) downloadFn,
-    void Function(double progress, String speed)? onProgress,
   }) async* {
     final keys = _keyBytes([masterKey, ...fallbackKeys]);
-    final speed = _AverageSpeed();
-    for (int i = 0; i < chunkRecords.length; i++) {
-      final part = await _fetchChunk(chunkRecords[i], keys, isEncrypted, downloadFn);
-      yield part;
-      onProgress?.call((i + 1) / chunkRecords.length, speed.add(part.length));
+    for (final record in chunkRecords) {
+      yield await _fetchChunk(record, keys, isEncrypted, downloadFn);
     }
   }
 
@@ -313,18 +301,7 @@ class _CannotOpen extends StateError {
   String toString() => message;
 }
 
-class _AverageSpeed {
-  final Stopwatch _watch = Stopwatch()..start();
-  int _bytes = 0;
-
-  String add(int bytes) {
-    _bytes += bytes;
-    final elapsed = _watch.elapsedMilliseconds;
-    return elapsed == 0 ? "" : formatSpeed(_bytes * 1000 / elapsed);
-  }
-}
-
 String formatSpeed(double bytesPerSecond) {
-  final kb = bytesPerSecond / 1024;
-  return kb >= 1024 ? "${(kb / 1024).toStringAsFixed(1)} MB/s" : "${kb.toStringAsFixed(0)} KB/s";
+  final kb = bytesPerSecond / 1000;
+  return kb >= 1000 ? "${(kb / 1000).toStringAsFixed(1)} MB/s" : "${kb.toStringAsFixed(0)} KB/s";
 }

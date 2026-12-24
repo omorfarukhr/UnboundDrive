@@ -13,8 +13,10 @@ import '../../../../core/security/secure_vault_manifest.dart';
 import '../../../../core/security/zero_knowledge_crypto.dart';
 import '../../../../core/telegram/bridge_session.dart';
 import '../../../../core/telegram/telegram_backend.dart';
+import '../../../../core/streaming/streamed_file.dart';
 import '../../../../core/telegram/vault_messages.dart';
 import '../../../../core/transfers/resumable_transfer_manager.dart';
+import '../../../../core/transfers/speed_meter.dart';
 import '../../../../core/transfers/upload_journal.dart';
 import '../../../../core/transfers/upload_source.dart';
 import '../../../../core/utils/file_chunker.dart';
@@ -250,46 +252,103 @@ class VaultStorageService {
     return parts;
   }
 
-  Future<Uint8List> Function(ChunkRecord) _downloader(DriveItem item, int partCount, String? userPhone) =>
-      (chunk) => _backend.downloadChunk(
-            message: VaultMessageRef(
-              messageId: chunk.telegramMessageId,
-              chatId: chunk.chatId,
-              fileName: item.storedName,
-              partCount: partCount,
-            ),
-            userPhone: userPhone,
-          );
+  static VaultMessageRef _messageOf(DriveItem item, ChunkRecord part, int partCount) => VaultMessageRef(
+        messageId: part.telegramMessageId,
+        chatId: part.chatId,
+        fileName: item.storedName,
+        partCount: partCount,
+      );
 
-  void Function(double, String) _reportDownload(DriveItem item, String transferId) {
+  Future<Uint8List> Function(ChunkRecord) _downloader(
+    DriveItem item,
+    int partCount,
+    String? userPhone,
+    void Function(int part, double received) report,
+  ) =>
+      (chunk) async {
+        final bytes = await _backend.downloadChunk(
+          message: _messageOf(item, chunk, partCount),
+          userPhone: userPhone,
+          onProgress: (received, total) => report(chunk.index, total > 0 ? min(received / total, 1) : 0),
+        );
+        report(chunk.index, 1);
+        return bytes;
+      };
+
+  /// Lists a download in the Transfer Center.
+  String _addDownload(DriveItem item) {
+    final id = "dl_${DateTime.now().microsecondsSinceEpoch}_${item.name.hashCode}";
     _transferManager?.addTransfer(TransferItem(
-      id: transferId,
+      id: id,
       fileName: item.name,
       totalBytes: item.size,
       type: TransferType.download,
       status: TransferStatus.inProgress,
+      stage: "Downloading from Telegram",
       isEncrypted: item.isEncrypted,
       createdAt: DateTime.now(),
     ));
-    return (progress, speed) => _transferManager?.updateProgress(
-          id: transferId,
-          bytesTransferred: (item.size * progress).toInt(),
-          progress: progress,
-          speed: speed,
-        );
+    return id;
   }
 
-  static String _downloadId(DriveItem item) => "dl_${DateTime.now().microsecondsSinceEpoch}_${item.name.hashCode}";
+  void Function(double, String) _listProgress(DriveItem item, String id) =>
+      (progress, speed) => _transferManager?.updateProgress(
+            id: id,
+            bytesTransferred: (item.size * progress).toInt(),
+            progress: progress,
+            speed: speed,
+          );
 
-  /// Downloads and decrypts a file into memory.
+  /// Forgets the transfers of the account that was logged in before.
+  void clearTransfers() => _transferManager?.clear();
+
+  /// Turns what is known about single parts, from 0 to 1, into the progress of the file.
+  static void Function(int part, double received) _progressOf(
+    List<ChunkRecord> parts,
+    void Function(double progress, String speed) report,
+  ) {
+    final total = parts.fold<int>(0, (sum, p) => sum + p.byteLength);
+    final received = <int, double>{};
+    final meter = SpeedMeter()..averageOnly = false;
+    final watch = Stopwatch()..start();
+    return (part, share) {
+      received[part] = share;
+      final bytes = parts.fold<double>(0, (sum, p) => sum + p.byteLength * (received[p.index] ?? 0));
+      // Decrypting and checking follow
+      report(total == 0 ? 0 : min(bytes / total, 0.99), formatSpeed(meter.add(watch.elapsed, bytes.round())));
+    };
+  }
+
+  bool get canStream => _backend.canStream;
+
+  /// Opens a file for watching or listening while it downloads.
+  Future<StreamedFile> openStream({
+    required DriveItem item,
+    required enc.Key masterKey,
+    List<enc.Key> fallbackKeys = const [],
+    String? userPhone,
+  }) {
+    final parts = _partsOf(item);
+    return StreamedFile.open(
+      partLengths: [for (final p in parts) p.byteLength],
+      openPart: (index) =>
+          _backend.openPart(message: _messageOf(item, parts[index], parts.length), userPhone: userPhone),
+      keys: [for (final key in [masterKey, ...fallbackKeys]) Uint8List.fromList(key.bytes)],
+      isEncrypted: item.isEncrypted,
+    );
+  }
+
+  /// Downloads and decrypts a file into memory. With [onProgress] it is not
+  /// listed as a download, because the caller shows the progress.
   Future<Uint8List> downloadFile({
     required DriveItem item,
     required enc.Key masterKey,
     List<enc.Key> fallbackKeys = const [],
     String? userPhone,
+    void Function(double progress, String speed)? onProgress,
   }) async {
-    final id = _downloadId(item);
-    final report = _reportDownload(item, id);
+    final id = onProgress == null ? _addDownload(item) : "";
+    final report = onProgress ?? _listProgress(item, id);
     try {
       final parts = _partsOf(item);
       final bytes = await _resumableManager.executeResumableDownload(
@@ -297,13 +356,12 @@ class VaultStorageService {
         masterKey: masterKey,
         fallbackKeys: fallbackKeys,
         isEncrypted: item.isEncrypted,
-        downloadFn: _downloader(item, parts.length, userPhone),
-        onProgress: report,
+        downloadFn: _downloader(item, parts.length, userPhone, _progressOf(parts, report)),
       );
       _transferManager?.completeTransfer(id);
       return bytes;
     } catch (e) {
-      _transferManager?.failTransfer(id, e.toString());
+      _transferManager?.failTransfer(id, e);
       rethrow;
     }
   }
@@ -315,8 +373,8 @@ class VaultStorageService {
     List<enc.Key> fallbackKeys = const [],
     String? userPhone,
   }) async* {
-    final id = _downloadId(item);
-    final report = _reportDownload(item, id);
+    final id = _addDownload(item);
+    final report = _listProgress(item, id);
     try {
       final parts = _partsOf(item);
       yield* _resumableManager.downloadInOrder(
@@ -324,12 +382,11 @@ class VaultStorageService {
         masterKey: masterKey,
         fallbackKeys: fallbackKeys,
         isEncrypted: item.isEncrypted,
-        downloadFn: _downloader(item, parts.length, userPhone),
-        onProgress: report,
+        downloadFn: _downloader(item, parts.length, userPhone, _progressOf(parts, report)),
       );
       _transferManager?.completeTransfer(id);
     } catch (e) {
-      _transferManager?.failTransfer(id, e.toString());
+      _transferManager?.failTransfer(id, e);
       rethrow;
     }
   }

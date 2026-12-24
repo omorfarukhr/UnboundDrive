@@ -197,6 +197,7 @@ class UploadChannel(private val context: Context) : MethodChannel.MethodCallHand
         when (call.method) {
             "show" -> UploadService.show(context, content)
             "finish" -> UploadService.finish(context, content)
+            "hide" -> UploadService.finish(context, null)
             else -> {
                 result.notImplemented()
                 return

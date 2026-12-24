@@ -11,6 +11,12 @@ class RealVideoPlayerWidget extends StatelessWidget {
   final String fileName;
   final String extension;
 
+  /// Shown until the video plays.
+  final Uint8List? poster;
+
+  /// Called once if the video cannot be played. Without it the player says so itself.
+  final void Function()? onError;
+
   const RealVideoPlayerWidget({
     super.key,
     required this.videoId,
@@ -18,6 +24,8 @@ class RealVideoPlayerWidget extends StatelessWidget {
     this.videoUrl,
     required this.fileName,
     required this.extension,
+    this.poster,
+    this.onError,
   });
 
   @override
@@ -28,6 +36,8 @@ class RealVideoPlayerWidget extends StatelessWidget {
       videoUrl: videoUrl,
       fileName: fileName,
       extension: extension,
+      poster: poster,
+      onError: onError,
     );
   }
 }

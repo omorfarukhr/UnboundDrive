@@ -10,6 +10,8 @@ Widget buildPlatformVideoPlayer({
   String? videoUrl,
   required String fileName,
   required String extension,
+  Uint8List? poster,
+  void Function()? onError,
 }) {
   final ext = extension.toLowerCase();
   String mimeType = 'video/mp4';

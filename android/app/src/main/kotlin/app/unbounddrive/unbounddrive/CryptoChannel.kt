@@ -30,9 +30,20 @@ class CryptoChannel : MethodChannel.MethodCallHandler {
     private val main = Handler(Looper.getMainLooper())
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
-        val source = File(call.argument<String>("path")!!)
+        val source = File(call.argument<String>("path") ?: "")
         val action: () -> Any = when (call.method) {
             "sha256" -> ({ sha256(source) })
+            "verify" -> ({ verify(source, call.argument<ByteArray>("key")!!) })
+            "decryptBlocks" -> ({
+                Cipher.getInstance("AES/CBC/NoPadding").run {
+                    init(
+                        Cipher.DECRYPT_MODE,
+                        SecretKeySpec(call.argument<ByteArray>("key")!!, "AES"),
+                        IvParameterSpec(call.argument<ByteArray>("iv")!!),
+                    )
+                    doFinal(call.argument<ByteArray>("data")!!)
+                }
+            })
             "seal" -> ({
                 seal(
                     source,
@@ -95,19 +106,24 @@ class CryptoChannel : MethodChannel.MethodCallHandler {
         }
     }
 
+    private fun verify(source: File, key: ByteArray): Boolean = RandomAccessFile(source, "r").use { verifiedIv(it, key) != null }
+
+    /** The IV, or null if the key is wrong or the data was changed. */
+    private fun verifiedIv(input: RandomAccessFile, key: ByteArray): ByteArray? {
+        val header = ByteArray(HEADER)
+        input.readFully(header)
+        if (!header.copyOf(4).contentEquals(MAGIC)) throw IOException("Not an UnboundDrive file")
+        val iv = header.copyOfRange(4, 20)
+        val mac = mac(key, iv)
+        input.forEachBlock(input.length() - HEADER) { buffer, size -> mac.update(buffer, 0, size) }
+        return iv.takeIf { MessageDigest.isEqual(mac.doFinal(), header.copyOfRange(20, HEADER)) }
+    }
+
     /** Returns false, without decrypting anything, if the key is wrong or the data was changed. */
     private fun open(source: File, key: ByteArray, target: File): Boolean {
         RandomAccessFile(source, "r").use { input ->
-            val header = ByteArray(HEADER)
-            input.readFully(header)
-            if (!header.copyOf(4).contentEquals(MAGIC)) throw IOException("Not an UnboundDrive file")
-            val iv = header.copyOfRange(4, 20)
+            val iv = verifiedIv(input, key) ?: return false
             val length = input.length() - HEADER
-
-            val mac = mac(key, iv)
-            input.forEachBlock(length) { buffer, size -> mac.update(buffer, 0, size) }
-            if (!MessageDigest.isEqual(mac.doFinal(), header.copyOfRange(20, HEADER))) return false
-
             val cipher = cipher(Cipher.DECRYPT_MODE, key, iv)
             input.seek(HEADER.toLong())
             replacing(target) { output ->

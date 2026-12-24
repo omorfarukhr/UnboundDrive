@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io' as io;
 import 'dart:typed_data';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -8,11 +9,12 @@ import 'package:tdlib/td_runtime.dart' as td;
 import '../../features/auth/domain/models/auth_state.dart';
 import '../constants/app_version.dart';
 import '../constants/telegram_constants.dart';
-import '../network/upload_watch.dart';
+import '../network/transfer_watch.dart';
 import '../platform/native_crypto.dart';
 import '../platform/network_monitor.dart';
 import '../transfers/resumable_transfer_manager.dart';
 import '../transfers/sealed_part.dart';
+import '../streaming/part_reader.dart';
 import 'http_bridge_backend.dart';
 import 'telegram_backend.dart';
 import 'vault_messages.dart';
@@ -136,6 +138,12 @@ class TdlibNativeBackend implements TelegramVaultBackend {
   void _openNewConnections() {
     _lastReconnect = DateTime.now();
     _client?.setNetworkType(_networkType ?? const td.NetworkTypeOther()).ignore();
+  }
+
+  /// Two parts can notice the same dead connection.
+  void _replaceDeadConnections() {
+    final last = _lastReconnect;
+    if (last == null || DateTime.now().difference(last) > const Duration(seconds: 20)) _openNewConnections();
   }
 
   Future<void> _closeCurrentClient() async {
@@ -669,6 +677,12 @@ class TdlibNativeBackend implements TelegramVaultBackend {
     if (phone == null || phone.isEmpty) {
       throw StateError("Unauthorized. Please log in to Telegram first.");
     }
+    // An upload of an account that was logged out meanwhile would bring it back
+    // and end the login of the next one
+    final active = prefs.getString(_keyPhone);
+    if (active == null || _digitsOnly(active) != _digitsOnly(phone)) {
+      throw StateError("This account is logged out.");
+    }
     final client = await _ensureClientForPhone(phone);
     if (_latestAuthState is! td.AuthorizationStateReady) {
       await _waitForAuthChange(
@@ -787,13 +801,9 @@ class TdlibNativeBackend implements TelegramVaultBackend {
     final sentCompleter = Completer<int>();
     final bufferedSucceeded = <int, int>{};
     final bufferedFailed = <int, String>{};
-    final watch = UploadWatch(
-      sentBytes: NetworkMonitor.sentBytes,
-      reconnect: () {
-        // Two parts can notice the same dead connection
-        final last = _lastReconnect;
-        if (last == null || DateTime.now().difference(last) > const Duration(seconds: 20)) _openNewConnections();
-      },
+    final watch = TransferWatch(
+      movedBytes: NetworkMonitor.sentBytes,
+      reconnect: _replaceDeadConnections,
       onRate: (rate) => _sendRate = rate,
     );
 
@@ -942,8 +952,22 @@ class TdlibNativeBackend implements TelegramVaultBackend {
   Future<Uint8List> downloadChunk({
     required VaultMessageRef message,
     String? userPhone,
+    void Function(int receivedBytes, int totalBytes)? onProgress,
   }) async {
     final client = await _getReadyClient(userPhone);
+    return _downloadFile(client, await _fileOf(client, message), onProgress);
+  }
+
+  @override
+  bool get canStream => true;
+
+  @override
+  Future<PartReader> openPart({required VaultMessageRef message, String? userPhone}) async {
+    final client = await _getReadyClient(userPhone);
+    return _TdlibPartReader(client, await _fileOf(client, message), _replaceDeadConnections);
+  }
+
+  Future<td.File> _fileOf(td.TdClient client, VaultMessageRef message) async {
     final targetMsg = await _findVaultMessage(client, message);
     if (targetMsg == null) {
       throw Exception("'${message.fileName}' was not found in Telegram, or some of its parts are missing (404).");
@@ -954,7 +978,7 @@ class TdlibNativeBackend implements TelegramVaultBackend {
       throw Exception("Message ${message.messageId} has no downloadable media.");
     }
 
-    return _downloadFile(client, fileObj);
+    return fileObj;
   }
 
   @override
@@ -1058,8 +1082,9 @@ class TdlibNativeBackend implements TelegramVaultBackend {
       final chatId = _vaultChatId ?? _savedMessagesChatId;
       if (chatId == null) return false;
 
-      final tempDir = await getTemporaryDirectory();
-      final tempFile = io.File("${tempDir.path}/vault_ledger_${DateTime.now().microsecondsSinceEpoch}.ubd");
+      // People see this name in the channel and wonder about files they did not upload
+      final folder = await (await getTemporaryDirectory()).createTemp("list");
+      final tempFile = io.File("${folder.path}/UnboundDrive file list - do not delete.ubd");
       await tempFile.writeAsBytes(manifestEnvelope, flush: true);
 
       try {
@@ -1072,7 +1097,7 @@ class TdlibNativeBackend implements TelegramVaultBackend {
         );
       } finally {
         try {
-          if (await tempFile.exists()) await tempFile.delete();
+          await folder.delete(recursive: true);
         } catch (_) {}
       }
       try {
@@ -1101,11 +1126,28 @@ class TdlibNativeBackend implements TelegramVaultBackend {
   }
 
   /// Reads a file and removes TDLib's copy, which would stay on the phone forever.
-  Future<Uint8List> _downloadFile(td.TdClient client, td.File file) async {
-    final downloaded = await client.invoke(
-      td.DownloadFile(fileId: file.id, priority: 32, offset: 0, limit: 0, synchronous: true),
-      timeout: const Duration(minutes: 10),
-    );
+  Future<Uint8List> _downloadFile(
+    td.TdClient client,
+    td.File file, [
+    void Function(int receivedBytes, int totalBytes)? onProgress,
+  ]) async {
+    final watch = TransferWatch(movedBytes: NetworkMonitor.receivedBytes, reconnect: _replaceDeadConnections);
+    final sub = client.on<td.UpdateFile>().where((u) => u.file.id == file.id).listen((update) {
+      watch.confirmed();
+      onProgress?.call(update.file.local.downloadedSize, update.file.size);
+    });
+    final td.File downloaded;
+    try {
+      downloaded = await watch.wait(client.invoke(
+        td.DownloadFile(fileId: file.id, priority: 32, offset: 0, limit: 0, synchronous: true),
+        timeout: const Duration(days: 1), // the watch notices when nothing moves
+      ));
+    } on TimeoutException {
+      client.invoke(td.CancelDownloadFile(fileId: file.id, onlyIfPending: false)).ignore();
+      throw TimeoutException("The connection to Telegram is too slow or was lost");
+    } finally {
+      await sub.cancel();
+    }
     if (!downloaded.local.isDownloadingCompleted || downloaded.local.path.isEmpty) {
       throw Exception("The download from Telegram did not finish.");
     }
@@ -1114,5 +1156,98 @@ class TdlibNativeBackend implements TelegramVaultBackend {
       await client.invoke(td.DeleteFile(fileId: file.id));
     } catch (_) {}
     return bytes;
+  }
+}
+
+class _TdlibPartReader implements PartReader {
+  /// A place this close behind the running download is worth waiting for.
+  static const int _soon = 1024 * 1024;
+
+  final td.TdClient _client;
+  final int _fileId;
+  final void Function() _reconnect;
+  late final StreamSubscription<td.UpdateFile> _sub;
+  final Completer<String> _whole = Completer();
+  Completer<void> _news = Completer();
+  bool _isClosed = false;
+
+  /// Where the running download started. Null if there is none.
+  int? _from;
+  int _received = 0;
+
+  @override
+  final int length;
+
+  _TdlibPartReader(this._client, td.File file, this._reconnect)
+      : _fileId = file.id,
+        length = file.size {
+    _whole.future.ignore();
+    _sub = _client.on<td.UpdateFile>().where((u) => u.file.id == _fileId).listen((u) => _look(u.file));
+    _look(file);
+  }
+
+  void _look(td.File file) {
+    final local = file.local;
+    _received = local.downloadedSize;
+    if (local.isDownloadingCompleted) {
+      if (!_whole.isCompleted) _whole.complete(local.path);
+    } else if (!local.isDownloadingActive) {
+      _from = null;
+    }
+    _news.complete();
+    _news = Completer();
+  }
+
+  @override
+  Future<String> get whole => _whole.future;
+
+  Future<int> _readyFrom(int offset) async =>
+      (await _client.invoke(td.GetFileDownloadedPrefixSize(fileId: _fileId, offset: offset))).size;
+
+  @override
+  Future<Uint8List> read(int start, int end, {bool Function()? isCurrent}) async {
+    final quiet = Stopwatch()..start();
+    int seen = _received;
+    while (true) {
+      if (_isClosed) throw StateError("The file is closed.");
+      if (await _readyFrom(start) >= end - start) {
+        final part = await _client.invoke(td.ReadFilePart(fileId: _fileId, offset: start, count: end - start));
+        return base64Decode(part.data);
+      }
+      if (isCurrent?.call() ?? true) await _downloadFrom(start);
+
+      await _news.future.timeout(const Duration(seconds: 1), onTimeout: () {});
+      if (_received != seen) {
+        seen = _received;
+        quiet.reset();
+      } else if (quiet.elapsed > TransferWatch.giveUpAfter) {
+        throw TimeoutException("The connection to Telegram is too slow or was lost");
+      } else if (quiet.elapsed > TransferWatch.stuckAfter * 2) {
+        _reconnect();
+      }
+    }
+  }
+
+  Future<void> _downloadFrom(int start) async {
+    final from = _from;
+    if (from != null && start >= from && start <= from + await _readyFrom(from) + _soon) return;
+    _from = start;
+    await _client.invoke(
+      td.DownloadFile(fileId: _fileId, priority: 32, offset: start, limit: 0, synchronous: false),
+    );
+  }
+
+  @override
+  Future<void> close() async {
+    if (_isClosed) return;
+    _isClosed = true;
+    await _sub.cancel();
+    if (!_whole.isCompleted) _whole.completeError(StateError("The file is closed."));
+    try {
+      await _client.invoke(td.CancelDownloadFile(fileId: _fileId, onlyIfPending: false));
+      await _client.invoke(td.DeleteFile(fileId: _fileId));
+    } catch (_) {
+      // Removed with the next login, see _trimStorage
+    }
   }
 }

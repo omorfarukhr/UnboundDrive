@@ -11,6 +11,8 @@ Widget buildPlatformVideoPlayer({
   String? videoUrl,
   required String fileName,
   required String extension,
+  Uint8List? poster,
+  void Function()? onError,
 }) {
   return NativeVideoPlayerWidget(
     videoId: videoId,
@@ -18,6 +20,8 @@ Widget buildPlatformVideoPlayer({
     videoUrl: videoUrl,
     fileName: fileName,
     extension: extension,
+    poster: poster,
+    onError: onError,
   );
 }
 
@@ -27,6 +31,8 @@ class NativeVideoPlayerWidget extends StatefulWidget {
   final String? videoUrl;
   final String fileName;
   final String extension;
+  final Uint8List? poster;
+  final void Function()? onError;
 
   const NativeVideoPlayerWidget({
     super.key,
@@ -35,6 +41,8 @@ class NativeVideoPlayerWidget extends StatefulWidget {
     this.videoUrl,
     required this.fileName,
     required this.extension,
+    this.poster,
+    this.onError,
   });
 
   @override
@@ -76,6 +84,7 @@ class _NativeVideoPlayerWidgetState extends State<NativeVideoPlayerWidget> {
         throw Exception("No video source provided.");
       }
 
+      _controller!.addListener(_watchForErrors);
       await _controller!.initialize();
       _controller!.setLooping(true);
       _controller!.play();
@@ -86,13 +95,22 @@ class _NativeVideoPlayerWidgetState extends State<NativeVideoPlayerWidget> {
         });
       }
     } catch (e) {
-      if (mounted) {
-        setState(() {
-          _hasError = true;
-          _errorMessage = e.toString();
-        });
-      }
+      _fail(e.toString());
     }
+  }
+
+  /// Also while it is playing, for example if the connection is lost.
+  void _watchForErrors() {
+    if (_controller!.value.hasError) _fail(_controller!.value.errorDescription ?? "Unknown error");
+  }
+
+  void _fail(String message) {
+    if (!mounted || _hasError) return;
+    setState(() {
+      _hasError = true;
+      _errorMessage = message;
+    });
+    widget.onError?.call();
   }
 
   @override
@@ -198,25 +216,28 @@ class _NativeVideoPlayerWidgetState extends State<NativeVideoPlayerWidget> {
           borderRadius: BorderRadius.circular(16),
           border: Border.all(color: AppColors.darkBorder),
         ),
-        child: const Center(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              CircularProgressIndicator(color: AppColors.primaryLight, strokeWidth: 2.5),
-              SizedBox(height: 14),
-              Text(
-                "Decrypting & Initializing Native Player...",
-                style: TextStyle(color: AppColors.textMuted, fontSize: 12),
-              ),
-            ],
-          ),
+        clipBehavior: Clip.antiAlias,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            if (widget.poster != null)
+              Image.memory(widget.poster!, fit: BoxFit.contain, errorBuilder: (_, __, ___) => const SizedBox()),
+            const Center(child: CircularProgressIndicator(color: AppColors.primaryLight, strokeWidth: 2.5)),
+          ],
         ),
       );
     }
 
-    final isPlaying = _controller!.value.isPlaying;
-    final duration = _controller!.value.duration;
-    final position = _controller!.value.position;
+    return ValueListenableBuilder(
+      valueListenable: _controller!,
+      builder: (context, value, _) => _buildPlayer(value),
+    );
+  }
+
+  Widget _buildPlayer(VideoPlayerValue value) {
+    final isPlaying = value.isPlaying;
+    final duration = value.duration;
+    final position = value.position;
 
     return Container(
       decoration: BoxDecoration(
@@ -240,9 +261,11 @@ class _NativeVideoPlayerWidgetState extends State<NativeVideoPlayerWidget> {
                 child: VideoPlayer(_controller!),
               ),
             ),
+            if (value.isBuffering)
+              const Center(child: CircularProgressIndicator(color: Colors.white70, strokeWidth: 2.5)),
             if (_showControls) ...[
               // Center Play/Pause button
-              Center(
+              if (!value.isBuffering) Center(
                 child: IconButton(
                   iconSize: 56,
                   icon: Icon(
