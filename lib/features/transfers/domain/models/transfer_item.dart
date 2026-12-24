@@ -11,6 +11,9 @@ class TransferItem {
   final TransferStatus status;
   final double progress;
   final String speed;
+
+  /// What is happening right now, for example "Encrypting".
+  final String stage;
   final bool isEncrypted;
   final String? errorMessage;
   final DateTime createdAt;
@@ -26,7 +29,8 @@ class TransferItem {
     required this.type,
     this.status = TransferStatus.queued,
     this.progress = 0.0,
-    this.speed = "0 KB/s",
+    this.speed = "",
+    this.stage = "",
     this.isEncrypted = true,
     this.errorMessage,
     required this.createdAt,
@@ -45,9 +49,11 @@ class TransferItem {
     TransferStatus? status,
     double? progress,
     String? speed,
+    String? stage,
     bool? isEncrypted,
     String? errorMessage,
     DateTime? createdAt,
+    String? resumeKey,
   }) {
     return TransferItem(
       id: id ?? this.id,
@@ -58,10 +64,11 @@ class TransferItem {
       status: status ?? this.status,
       progress: progress ?? this.progress,
       speed: speed ?? this.speed,
+      stage: stage ?? this.stage,
       isEncrypted: isEncrypted ?? this.isEncrypted,
       errorMessage: errorMessage ?? this.errorMessage,
       createdAt: createdAt ?? this.createdAt,
-      resumeKey: resumeKey,
+      resumeKey: resumeKey ?? this.resumeKey,
     );
   }
 }

@@ -8,8 +8,9 @@ import 'package:tdlib/td_runtime.dart' as td;
 import '../../features/auth/domain/models/auth_state.dart';
 import '../constants/app_version.dart';
 import '../constants/telegram_constants.dart';
-import '../network/idle_timeout.dart';
+import '../network/upload_watch.dart';
 import '../platform/native_crypto.dart';
+import '../platform/network_monitor.dart';
 import '../transfers/resumable_transfer_manager.dart';
 import '../transfers/sealed_part.dart';
 import 'http_bridge_backend.dart';
@@ -83,11 +84,23 @@ class TdlibNativeBackend implements TelegramVaultBackend {
   int? _savedMessagesChatId;
   Future<int?>? _ensuringChannelFuture;
 
+  StreamSubscription<String>? _networkSub;
+  td.NetworkType? _networkType;
+  DateTime? _lastReconnect;
+  bool _isConnected = false;
+  double? _sendRate;
+
+  /// Temporary IDs of the messages this run of the app is sending.
+  final Set<int> _sending = {};
+
   TdlibNativeBackend({FlutterSecureStorage? secureStorage})
       : _secureStorage = secureStorage ?? const FlutterSecureStorage();
 
   @override
   bool get isNativeTdlib => true;
+
+  @override
+  TelegramLink get link => TelegramLink(isConnected: _isConnected, bytesPerSecond: _sendRate);
 
   @override
   Stream<void> get sessionExpired => const Stream.empty();
@@ -97,11 +110,32 @@ class TdlibNativeBackend implements TelegramVaultBackend {
   Future<td.TdRuntime> _ensureRuntime() async {
     final rt = _runtime ??= await td.TdRuntime.start(
       logVerbosityLevel: 1,
-      checkVersion: false,
+      // Never turn this off. With another version of the library the app cannot read
+      // some of its answers, and uploads wait forever for news that has arrived.
+      checkVersion: true,
       defaultTimeout: const Duration(seconds: 45),
     );
     await rt.ensureReceiving();
     return rt;
+  }
+
+  /// TDLib does not notice when the phone changes the network, for example when a
+  /// VPN connects, and goes on waiting for connections that no longer exist.
+  void _watchNetwork() {
+    _networkSub ??= NetworkMonitor.changes.listen((type) {
+      _networkType = switch (type) {
+        "wifi" => const td.NetworkTypeWiFi(),
+        "mobile" => const td.NetworkTypeMobile(),
+        "none" => const td.NetworkTypeNone(),
+        _ => const td.NetworkTypeOther(),
+      };
+      _openNewConnections();
+    }, onError: (Object _) {});
+  }
+
+  void _openNewConnections() {
+    _lastReconnect = DateTime.now();
+    _client?.setNetworkType(_networkType ?? const td.NetworkTypeOther()).ignore();
   }
 
   Future<void> _closeCurrentClient() async {
@@ -115,6 +149,8 @@ class TdlibNativeBackend implements TelegramVaultBackend {
     _allVaultChatIds.clear();
     _savedMessagesChatId = null;
     _ensuringChannelFuture = null;
+    _isConnected = false;
+    _sending.clear();
     if (old != null && !old.isClosed) {
       try {
         await old.close(timeout: const Duration(seconds: 5));
@@ -143,6 +179,10 @@ class TdlibNativeBackend implements TelegramVaultBackend {
     final client = rt.createClient();
     _client = client;
     _activePhoneDigits = digits;
+    client.on<td.UpdateConnectionState>().listen((update) {
+      if (_client != client) return;
+      _isConnected = update.state is td.ConnectionStateReady || update.state is td.ConnectionStateUpdating;
+    });
 
     final appDir = await getApplicationDocumentsDirectory();
     final baseDir = "${appDir.path}/.tdlib_vault/$digits";
@@ -177,6 +217,8 @@ class TdlibNativeBackend implements TelegramVaultBackend {
             systemVersion: io.Platform.operatingSystemVersion,
             applicationVersion: appVersion,
           ));
+          _watchNetwork();
+          if (_networkType != null) _openNewConnections();
         } catch (e) {
           if (!readyCompleter.isCompleted) readyCompleter.completeError(e);
         }
@@ -566,6 +608,7 @@ class TdlibNativeBackend implements TelegramVaultBackend {
       final matchingVaults = await _findAllVaultInChatIds(client, candidateIds.toList());
       if (matchingVaults.isNotEmpty) {
         _allVaultChatIds.addAll(matchingVaults);
+        await _dropUnsent(client);
         _vaultChatId = matchingVaults.first;
         return _vaultChatId;
       }
@@ -587,6 +630,35 @@ class TdlibNativeBackend implements TelegramVaultBackend {
     } catch (_) {
       return _savedMessagesChatId;
     }
+  }
+
+  /// TDLib goes on sending what was on its way when the app was closed. The app
+  /// uploads those parts again, so the old ones would only take up the
+  /// connection and leave copies in the channel that belong to no file.
+  Future<void> _dropUnsent(td.TdClient client) async {
+    for (final chatId in _candidateChatIds()) {
+      try {
+        final recent = await client
+            .invoke(td.GetChatHistory(
+                chatId: chatId, fromMessageId: 0, offset: 0, limit: 100, onlyLocal: true))
+            .timeout(const Duration(seconds: 10));
+        final unsent = [
+          for (final m in recent.messages)
+            if (m.sendingState != null && !_sending.contains(m.id) && _isFromVault(m)) m.id,
+        ];
+        if (unsent.isNotEmpty) {
+          await client.invoke(td.DeleteMessages(chatId: chatId, messageIds: unsent, revoke: true));
+        }
+      } catch (_) {
+        // They are sent twice, as before
+      }
+    }
+  }
+
+  /// Saved Messages also holds what the user writes there.
+  static bool _isFromVault(td.Message message) {
+    final content = message.content;
+    return content is td.MessageDocument && content.caption.text.startsWith("#unbound_");
   }
 
   Future<td.TdClient> _getReadyClient(String? userPhone) async {
@@ -715,11 +787,19 @@ class TdlibNativeBackend implements TelegramVaultBackend {
     final sentCompleter = Completer<int>();
     final bufferedSucceeded = <int, int>{};
     final bufferedFailed = <int, String>{};
-    final idle = IdleTimeout(const Duration(minutes: 3));
+    final watch = UploadWatch(
+      sentBytes: NetworkMonitor.sentBytes,
+      reconnect: () {
+        // Two parts can notice the same dead connection
+        final last = _lastReconnect;
+        if (last == null || DateTime.now().difference(last) > const Duration(seconds: 20)) _openNewConnections();
+      },
+      onRate: (rate) => _sendRate = rate,
+    );
 
     final sub = client.updates.listen((update) {
       // Telegram may send another part first, so any upload counts
-      if (update is td.UpdateFile && update.file.remote.isUploadingActive) idle.touch();
+      if (update is td.UpdateFile && update.file.remote.isUploadingActive) watch.confirmed();
       if (update is td.UpdateMessageSendSucceeded) {
         if (tempMessageId == null) {
           bufferedSucceeded[update.oldMessageId] = update.message.id;
@@ -744,12 +824,15 @@ class TdlibNativeBackend implements TelegramVaultBackend {
       final pendingMsg = await client.invoke(td.SendMessage(
         chatId: chatId,
         inputMessageContent: td.InputMessageDocument(
-          document: td.InputFileLocal(path: filePath),
-          disableContentTypeDetection: true,
+          document: td.InputDocument(
+            document: td.InputFileLocal(path: filePath),
+            disableContentTypeDetection: true,
+          ),
           caption: td.FormattedText(text: caption, entities: const []),
         ),
       ));
       tempMessageId = pendingMsg.id;
+      _sending.add(tempMessageId);
       tdFileId = _extractFileFromMessage(pendingMsg)?.id;
 
       // Immediately handle any events that fired before pendingMsg resolved
@@ -766,7 +849,7 @@ class TdlibNativeBackend implements TelegramVaultBackend {
       }
 
       try {
-        final finalMsgId = await idle.wait(sentCompleter.future);
+        final finalMsgId = await watch.wait(sentCompleter.future);
         onProgress?.call(totalBytes, totalBytes);
         return finalMsgId;
       } on TimeoutException {
@@ -777,6 +860,8 @@ class TdlibNativeBackend implements TelegramVaultBackend {
         throw TimeoutException("The connection to Telegram is too slow or was lost");
       }
     } finally {
+      _sending.remove(tempMessageId);
+      _sendRate = null;
       await sub.cancel();
     }
   }

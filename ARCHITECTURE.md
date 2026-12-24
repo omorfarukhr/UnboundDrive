@@ -59,7 +59,8 @@ both sides check the same values.
 1. The file is read piece by piece. It is split if it is larger than 50 MB.
 2. Workers encrypt and send the parts in parallel: two on a phone, four through the bridge. On Android, the system's
    own AES encrypts from file to file (`CryptoChannel.kt`). Everywhere else it is done in Dart, which is much slower.
-   Progress and speed come from what Telegram has received, and 100% means that Telegram confirmed the message.
+   Progress comes from what Telegram has received, and 100% means that Telegram confirmed the message. Until the first
+   confirmation, which takes minutes over a slow connection, the speed is what Android counts as sent.
 3. After each part, `UploadJournal` saves the progress in an encrypted file on the device.
 4. The new file is added to the list, and the list is uploaded again. Before that, the list in Telegram is read and
    merged, so changes of other devices are kept. The last five lists stay in the channel.
@@ -68,6 +69,15 @@ A failed part is tried three times. After that the upload stops and is shown in 
 and **Discard**. Resuming compares the checksum of the file, asks Telegram which parts still exist and sends the
 missing ones. `CircuitBreaker` blocks new requests for a moment after repeated errors, or for as long as Telegram
 demands when it limits the account.
+
+`TransferManager` is the only place that knows the progress. The Transfers tab and the notification
+(`UploadNotification`, `UploadService.kt`) both show what it says. The notification belongs to a foreground service,
+which keeps Android from stopping the app during an upload.
+
+`UploadWatch` tells a slow upload from a stuck one. If nothing leaves the phone for half a minute, it makes TDLib open
+new connections, and after three minutes it gives up. `NetworkChannel.kt` does the same as soon as the phone changes the
+network, for example when a VPN connects. TDLib cannot see that: left alone, it waited 135 seconds for a dead
+connection, and 2 seconds when told.
 
 Encryption runs in background isolates. Browsers do not support them, so on the web it runs on the main thread.
 
@@ -93,6 +103,10 @@ These were real bugs once. Please keep them in mind:
 - **TDLib and Telethon count differently.** TDLib's IDs are the server's IDs times 2^20. The app stores server IDs and
   converts them in `TdlibNativeBackend`.
 - **Never report success without a message ID from Telegram.**
+- **The Telegram library and its Dart code have to be the same version.** Leave `checkVersion` on. Version 1.8.56 of the
+  `tdlib` package came with the library 1.8.15, whose answers it could not read, so uploads waited forever.
+- **TDLib continues unfinished messages after a restart.** The app does not know them any more, so `_dropUnsent` removes
+  them before anything new is sent.
 - **Never run a login on an account's active client.** Telethon accepts any code on a client that is already logged in.
 - **Never write a list next to ones the passphrase cannot open.** A mistyped passphrase once replaced all folders.
 - **"Not found" and "not reachable" are different.** Only the first one means that something was deleted.
@@ -113,4 +127,5 @@ python -m unittest server/test_telegram_bridge.py embedded/test_gateway.py
 ```
 
 They use a fake Telegram that copies its unpleasant habits, such as repeating message IDs. Nothing connects to a real
-account. Not covered by tests are `TdlibNativeBackend`, the Kotlin code and the camera firmware on a real board.
+account. The tests in `integration_test` need an Android device and cover the Kotlin code. Not covered are logging in and
+uploading with `TdlibNativeBackend`, and the camera firmware on a real board.

@@ -5,7 +5,6 @@ import '../../../../core/utils/file_utils.dart';
 import '../../../auth/presentation/controllers/auth_controller.dart';
 import '../../../drive/presentation/controllers/drive_controller.dart';
 import '../../../drive/presentation/widgets/require_passphrase.dart';
-import '../../data/active_upload_notifier.dart';
 import '../../data/transfer_manager.dart';
 import '../../domain/models/transfer_item.dart';
 
@@ -90,8 +89,7 @@ class TransferCenterScreen extends ConsumerWidget {
       if (passphrase == null) return;
       await action(drive, passphrase, phone);
     } catch (e) {
-      ref.read(activeUploadProvider.notifier).dismiss();
-      messenger.showSnackBar(SnackBar(content: Text("$e"), backgroundColor: AppColors.error));
+      messenger.showSnackBar(SnackBar(content: Text(TransferManager.explain(e)), backgroundColor: AppColors.error));
     }
   }
 
@@ -206,7 +204,8 @@ class TransferCenterScreen extends ConsumerWidget {
           ClipRRect(
             borderRadius: BorderRadius.circular(8),
             child: LinearProgressIndicator(
-              value: item.progress,
+              // Moving while Telegram has not confirmed anything yet
+              value: item.status == TransferStatus.inProgress && item.progress == 0 ? null : item.progress,
               minHeight: 6,
               backgroundColor: const Color(0xFF334155),
               valueColor: AlwaysStoppedAnimation<Color>(
@@ -218,6 +217,13 @@ class TransferCenterScreen extends ConsumerWidget {
               ),
             ),
           ),
+          if (isFailed ? item.errorMessage != null : item.stage.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Text(
+              isFailed ? item.errorMessage! : item.stage,
+              style: TextStyle(color: isFailed ? AppColors.error : AppColors.textMuted, fontSize: 12),
+            ),
+          ],
           if (item.canResume) _buildResumeActions(context, ref, item.resumeKey!),
         ],
       ),

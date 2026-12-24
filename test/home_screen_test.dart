@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 import 'package:encrypt/encrypt.dart' as enc;
 import 'package:flutter/material.dart';
@@ -12,6 +13,7 @@ import 'package:unbounddrive/features/auth/presentation/controllers/auth_control
 import 'package:unbounddrive/features/drive/data/vault_storage_service.dart';
 import 'package:unbounddrive/features/drive/presentation/controllers/drive_controller.dart';
 import 'package:unbounddrive/features/drive/presentation/widgets/require_passphrase.dart';
+import 'package:unbounddrive/features/transfers/data/transfer_manager.dart';
 import 'package:unbounddrive/main.dart';
 import 'fake_vault.dart';
 
@@ -48,7 +50,8 @@ void main() {
     await tester.pumpWidget(ProviderScope(
       overrides: [
         telegramAuthServiceProvider.overrideWithValue(TelegramAuthService(backend: vault)),
-        vaultStorageServiceProvider.overrideWithValue(VaultStorageService(backend: vault)),
+        vaultStorageServiceProvider.overrideWith(
+            (ref) => VaultStorageService(backend: vault, transferManager: ref.watch(transferManagerProvider.notifier))),
       ],
       child: const UnboundDriveApp(initialHasSession: true),
     ));
@@ -61,8 +64,7 @@ void main() {
           MemorySource(name: name, bytes: Uint8List(5)),
           masterKey: enc.Key(Uint8List(32)),
           folderId: folder,
-          userPhone: phone,
-          showProgress: false));
+          userPhone: phone));
 
   testWidgets('the passphrase is chosen once and checked from then on', (tester) async {
     final container = await openApp(tester);
@@ -96,11 +98,11 @@ void main() {
     ask();
     await settle(tester);
     expect(find.text('Create Vault Passphrase'), findsOneWidget);
-    await enter('Save Passphrase', ['short', 'short']);
+    await enter('Save', ['short', 'short']);
     expect(find.textContaining('at least 10'), findsOneWidget);
-    await enter('Save Passphrase', ['five random words', 'five random word']);
+    await enter('Save', ['five random words', 'five random word']);
     expect(find.textContaining('not the same'), findsOneWidget);
-    await enter('Save Passphrase', ['five random words', 'five random words']);
+    await enter('Save', ['five random words', 'five random words']);
     expect(result, 'five random words');
 
     await tester.runAsync(() => drive.createFolder('Docs'));
@@ -175,5 +177,46 @@ void main() {
     expect(find.textContaining('could not be reached'), findsOneWidget);
     expect(find.text('Up to date'), findsNothing);
     expect(find.text('a.zip'), findsOneWidget);
+  });
+
+  testWidgets('an upload covers nothing: the Transfers tab counts it and shows how it goes', (tester) async {
+    final container = await openApp(tester);
+    final release = Completer<void>();
+    vault.whileSending = (_, __) => release.future;
+    late Future<void> upload;
+    await tester.runAsync(() async {
+      upload = container.read(driveControllerProvider.notifier).uploadSource(
+          MemorySource(name: 'holiday.zip', bytes: Uint8List(5)), masterKey: enc.Key(Uint8List(32)), userPhone: phone);
+    });
+    await settle(tester);
+    expect(find.textContaining('holiday.zip'), findsNothing, reason: 'it is not on the file screen');
+    expect(find.descendant(of: find.byType(NavigationBar), matching: find.text('1')), findsOneWidget);
+
+    await tester.tap(find.text('Transfers'));
+    await settle(tester);
+    expect(find.text('holiday.zip'), findsOneWidget);
+    expect(find.text('Uploading to Telegram'), findsOneWidget);
+
+    release.complete();
+    await tester.runAsync(() => upload);
+    await settle(tester);
+    expect(find.descendant(of: find.byType(NavigationBar), matching: find.text('1')), findsNothing);
+    await tester.tap(find.text('Files'));
+    await settle(tester);
+    expect(find.text('holiday.zip'), findsOneWidget);
+  });
+
+  testWidgets('a failed upload says why in the Transfers tab', (tester) async {
+    final container = await openApp(tester);
+    vault.failAfter = 0;
+    await tester.runAsync(() => container
+        .read(driveControllerProvider.notifier)
+        .uploadSource(MemorySource(name: 'a.zip', bytes: Uint8List(5)),
+            masterKey: enc.Key(Uint8List(32)), userPhone: phone)
+        .then((_) {}, onError: (_) {}));
+    await tester.tap(find.text('Transfers'));
+    await settle(tester);
+    expect(find.text('offline'), findsOneWidget);
+    expect(find.text('Resume'), findsOneWidget);
   });
 }

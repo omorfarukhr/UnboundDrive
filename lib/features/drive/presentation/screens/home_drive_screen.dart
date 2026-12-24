@@ -25,8 +25,9 @@ import '../../../auth/presentation/controllers/auth_controller.dart';
 import '../../../backup/data/camera_backup.dart';
 import '../../../backup/presentation/screens/backup_settings_screen.dart';
 import '../../../transfers/presentation/screens/transfer_center_screen.dart';
-import '../../../transfers/presentation/widgets/active_upload_hud.dart';
-import '../../../transfers/data/active_upload_notifier.dart';
+import '../../../transfers/data/transfer_manager.dart';
+import '../../../transfers/data/upload_notification.dart';
+import '../../../transfers/domain/models/transfer_item.dart';
 
 class HomeDriveScreen extends ConsumerStatefulWidget {
   const HomeDriveScreen({super.key});
@@ -158,6 +159,9 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
   }
 
   Widget _buildScaffold() {
+    ref.watch(uploadNotificationProvider); // keeps it running
+    final running = ref.watch(transferManagerProvider
+        .select((items) => items.where((i) => i.status == TransferStatus.inProgress).length));
     return Scaffold(
       appBar: AppBar(
         title: Row(
@@ -199,34 +203,33 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
           const SizedBox(width: 6),
         ],
       ),
-      body: Stack(
-        children: [
-          _buildCurrentBody(),
-          const ActiveUploadHUD(),
-        ],
-      ),
+      body: _buildCurrentBody(),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _currentNavIndex,
         onDestinationSelected: (idx) => setState(() => _currentNavIndex = idx),
         backgroundColor: AppColors.darkSurface,
         indicatorColor: AppColors.primary.withValues(alpha: 0.2),
-        destinations: const [
-          NavigationDestination(
+        destinations: [
+          const NavigationDestination(
             icon: Icon(Icons.folder_outlined),
             selectedIcon: Icon(Icons.folder_rounded, color: AppColors.accent),
             label: "Files",
           ),
-          NavigationDestination(
+          const NavigationDestination(
             icon: Icon(Icons.backup_outlined),
             selectedIcon: Icon(Icons.backup_rounded, color: AppColors.accent),
             label: "Backup",
           ),
           NavigationDestination(
-            icon: Icon(Icons.swap_vert_rounded),
-            selectedIcon: Icon(Icons.swap_vert_circle_rounded, color: AppColors.accent),
+            icon: Badge.count(
+              count: running,
+              isLabelVisible: running > 0,
+              child: const Icon(Icons.swap_vert_rounded),
+            ),
+            selectedIcon: const Icon(Icons.swap_vert_circle_rounded, color: AppColors.accent),
             label: "Transfers",
           ),
-          NavigationDestination(
+          const NavigationDestination(
             icon: Icon(Icons.settings_outlined),
             selectedIcon: Icon(Icons.settings_rounded, color: AppColors.accent),
             label: "Settings",
@@ -890,6 +893,7 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
+        scrollable: true, // the keyboard takes half of the screen
         backgroundColor: AppColors.darkCard,
         title: const Text("Public Share Relay URL", style: TextStyle(color: AppColors.textLight, fontWeight: FontWeight.bold)),
         content: Column(
@@ -1046,16 +1050,8 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
                       ref,
                       subtitle: "Set or enter your Vault Passphrase to encrypt your uploaded files.",
                     );
-                    if (pass == null || pass.isEmpty) return;
-                    final auth = ref.read(authControllerProvider);
-                    try {
-                      await ref.read(driveControllerProvider.notifier).pickAndUploadFiles(
-                        masterPassword: pass,
-                        userPhone: auth.phoneNumber,
-                        targetFolderId: _currentFolderId,
-                      );
-                    } catch (e) {
-                      ref.read(activeUploadProvider.notifier).failUpload(e.toString());
+                    if (pass != null && pass.isNotEmpty) {
+                      await _upload(ref.read(driveControllerProvider.notifier).pickAndUploadFiles, pass);
                     }
                   },
                 ),
@@ -1070,16 +1066,8 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
                       ref,
                       subtitle: "Set or enter your Vault Passphrase to encrypt your photos & videos.",
                     );
-                    if (pass == null || pass.isEmpty) return;
-                    final auth = ref.read(authControllerProvider);
-                    try {
-                      await ref.read(driveControllerProvider.notifier).pickAndUploadMedia(
-                        masterPassword: pass,
-                        userPhone: auth.phoneNumber,
-                        targetFolderId: _currentFolderId,
-                      );
-                    } catch (e) {
-                      ref.read(activeUploadProvider.notifier).failUpload(e.toString());
+                    if (pass != null && pass.isNotEmpty) {
+                      await _upload(ref.read(driveControllerProvider.notifier).pickAndUploadMedia, pass);
                     }
                   },
                 ),
@@ -1097,6 +1085,25 @@ class _HomeDriveScreenState extends ConsumerState<HomeDriveScreen> {
         );
       },
     );
+  }
+
+  Future<void> _upload(
+    Future<void> Function({required String masterPassword, String? userPhone, String? targetFolderId}) pickAndUpload,
+    String passphrase,
+  ) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final phone = ref.read(authControllerProvider).phoneNumber;
+    final folder = _currentFolderId;
+    await ref.read(uploadNotificationProvider).askPermission();
+    try {
+      await pickAndUpload(masterPassword: passphrase, userPhone: phone, targetFolderId: folder);
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(
+        content: Text(TransferManager.explain(e)),
+        backgroundColor: AppColors.error,
+        duration: const Duration(seconds: 8),
+      ));
+    }
   }
 
   void _showNewFolderDialog() {

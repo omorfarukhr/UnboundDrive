@@ -77,6 +77,7 @@ class _RelayLoginDialogState extends State<RelayLoginDialog> {
             : "Enter the code Telegram sent you.";
 
     return AlertDialog(
+      scrollable: true, // the keyboard takes half of the screen
       backgroundColor: AppColors.darkCard,
       title: const Text(
         "Log in to Share Relay",
